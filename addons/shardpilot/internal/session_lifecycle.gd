@@ -1,0 +1,79 @@
+extends RefCounted
+## INTERNAL — process-local background boundary, owned by the client driver.
+## A refused end keeps its pause; an accepted end owes a replacement until
+## that start is accepted. No lifecycle evidence survives a process restart.
+
+var owed_start := false
+var _observed_id := ""
+var _greatest_ms := -1
+var _backgrounded := false
+var _paused_id := ""
+var _paused_unix_ms := -1
+var _paused_ticks_ms := -1
+
+
+func accepted(session_id: String, at_ms: int, ticks_ms: int) -> void:
+	if session_id != _observed_id:
+		_observed_id = session_id
+		_greatest_ms = at_ms
+		owed_start = false
+		_paused_id = ""
+		if _backgrounded:
+			pause(session_id, true, [at_ms, ticks_ms])
+	else:
+		_greatest_ms = maxi(_greatest_ms, at_ms)
+
+
+func pause(session_id: String, active: bool, sample: Array[int]) -> void:
+	_backgrounded = true
+	if not active or session_id == "" or _paused_id == session_id:
+		return
+	_paused_id = session_id
+	_paused_unix_ms = sample[0]
+	_paused_ticks_ms = sample[1]
+
+
+func deadline(session_id: String, active: bool, sample: Array[int], timeout_ms: int) -> int:
+	if not active or _paused_id == "" or _paused_id != session_id:
+		return -1
+	# Monotonic time covers clock corrections while running; wall time also
+	# covers suspension on platforms whose monotonic clock stops in sleep.
+	# Neither proves suspended elapsed time across a backward wall correction.
+	var elapsed := maxi(sample[0] - _paused_unix_ms, sample[1] - _paused_ticks_ms)
+	if elapsed < timeout_ms:
+		return -1
+	return maxi(_greatest_ms, mini(_paused_unix_ms + timeout_ms, sample[0]))
+
+
+func is_backgrounded() -> bool:
+	return _backgrounded
+
+
+func foreground(clear_pause: bool = true) -> void:
+	_backgrounded = false
+	if clear_pause:
+		_paused_id = ""
+
+
+func ended() -> void:
+	_paused_id = ""
+	owed_start = true
+
+
+func denied() -> void:
+	# Consent discards the session's era, not the application's observed mode.
+	# A later accepted session still starts its own pause if no resume arrived.
+	owed_start = false
+	_observed_id = ""
+	_greatest_ms = -1
+	_paused_id = ""
+	_paused_unix_ms = -1
+	_paused_ticks_ms = -1
+
+
+func start_stamp(now_ms: int) -> int:
+	return maxi(now_ms, _greatest_ms) if owed_start else now_ms
+
+
+func end_stamp(now_ms: int) -> int:
+	return maxi(now_ms, _greatest_ms)
