@@ -1,6 +1,6 @@
 extends RefCounted
 ## Single source of truth for the SDK version and engine-support declarations.
 
-const SDK_VERSION := "0.7.0-alpha"
+const SDK_VERSION := "0.8.0-alpha"
 const ENGINE_FLOOR := "4.5"
 const SUPPORTED_ENGINES: Array[String] = ["4.5", "4.6", "4.7"]

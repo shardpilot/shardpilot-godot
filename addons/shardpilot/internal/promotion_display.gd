@@ -3,6 +3,7 @@ extends RefCounted
 
 const Card := preload("res://addons/shardpilot/promotion.gd")
 const Counters := preload("res://addons/shardpilot/internal/promotion_counters.gd")
+const SessionLifecycle := preload("res://addons/shardpilot/internal/session_lifecycle.gd")
 const SHOWN := "promotion_shown"
 const CLICKED := "promotion_clicked"
 const CLOSED := "promotion_closed"
@@ -11,7 +12,8 @@ var counters: Counters
 var _lineup: WeakRef
 var _handles := {}
 var _last_session := ""
-var _paused_at := -1
+var _paused_ticks_ms := -1
+var _paused_unix_ms := -1
 
 
 func _init(lineup: RefCounted, state: Counters) -> void:
@@ -24,20 +26,23 @@ func session_opened(id: String) -> void:
 		return
 	if _last_session != "" and _last_session != id:
 		counters.start_session()
-		_paused_at = -1
+		_paused_ticks_ms = -1
 	_last_session = id
 
 
-func pause(sample_ms: int) -> void:
-	if _paused_at < 0:
-		_paused_at = sample_ms
+func pause(sample: Array[int]) -> void:
+	if _paused_ticks_ms < 0:
+		_paused_unix_ms = sample[0]
+		_paused_ticks_ms = sample[1]
 
 
-func resume(sample_ms: int, timeout_ms: int) -> void:
-	if _paused_at >= 0 and sample_ms - _paused_at >= timeout_ms:
+func resume(sample: Array[int], timeout_ms: int) -> void:
+	if _paused_ticks_ms < 0:
+		return
+	if SessionLifecycle.elapsed_ms(sample, _paused_unix_ms, _paused_ticks_ms) >= timeout_ms:
 		counters.start_session()
 		_last_session = ""
-	_paused_at = -1
+	_paused_ticks_ms = -1
 
 
 static func _languages(requested: Variant, fallback: String) -> Array:
@@ -314,8 +319,9 @@ func action(card: Variant, context: Variant, name: String, require_current := fa
 		var eligible := current_row(card, context, false)
 		if context.get("presentation_allowed") != true or (require_current and eligible.is_empty()):
 			return false
-		if not eligible.is_empty():
-			counters.record(eligible, now, day, true)
+		# A host can report a displayed card after the lineup needs revalidation.
+		if not counters.record(state.row, now, day, true):
+			return false
 	else:
 		_handles.erase(card.get_instance_id())
 	owner.record_promotion_event(name, properties(state.row), now)

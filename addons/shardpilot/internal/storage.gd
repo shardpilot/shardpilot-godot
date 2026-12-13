@@ -1463,6 +1463,10 @@ static func sanitize_outbox_entries(entries: Variant) -> Array:
 			and not _valid_receipt_field(receipt.get("anonymous_id"))
 		):
 			continue
+		if receipt.has("superseded") and not (receipt["superseded"] is bool):
+			continue
+		if not _valid_grant_retry(receipt):
+			continue
 		var categories := receipt.get("categories") as Dictionary
 		var kind: String = receipt["kind"]
 		var copied := {
@@ -1490,9 +1494,112 @@ static func sanitize_outbox_entries(entries: Variant) -> Array:
 			copied["reason"] = receipt["reason"]
 		if receipt.get("anonymous_id") != null:
 			copied["anonymous_id"] = receipt["anonymous_id"]
+		if receipt.get("superseded") == true:
+			copied["superseded"] = true
+		if receipt.get("grant_retry_at_ms") != null:
+			copied["grant_retry_at_ms"] = int(receipt["grant_retry_at_ms"])
+			copied["grant_retry_attempt"] = int(receipt["grant_retry_attempt"])
+			copied["grant_emitted_kind"] = receipt["grant_emitted_kind"] == true
 		copied.merge(ConsentNotice.fields(receipt))
 		out.append(copied)
 	return out
+
+
+static func _valid_grant_retry(receipt: Dictionary) -> bool:
+	var has_at := receipt.has("grant_retry_at_ms")
+	var has_attempt := receipt.has("grant_retry_attempt")
+	var has_emitted := receipt.has("grant_emitted_kind")
+	if not has_at and not has_attempt and not has_emitted:
+		return receipt.get("superseded") != true
+	if not (has_at and has_attempt and has_emitted):
+		return false
+	var at: Variant = receipt["grant_retry_at_ms"]
+	var attempt: Variant = receipt["grant_retry_attempt"]
+	var emitted: Variant = receipt["grant_emitted_kind"]
+	if receipt.get("kind") != "anon" or not receipt_is_pure_grant(receipt):
+		return false
+	if not (at is int or at is float) or not is_finite(float(at)):
+		return false
+	if float(at) <= 0.0 or float(at) != floor(float(at)):
+		return false
+	if not (attempt is int or attempt is float) or not is_finite(float(attempt)):
+		return false
+	var attempt_f := float(attempt)
+	if attempt_f < 1.0 or attempt_f > 6.0 or attempt_f != floor(attempt_f):
+		return false
+	return emitted is bool
+
+
+static func grant_retry_parked(
+	receipt: Dictionary, anonymous_id: String, has_publishable_key: bool
+) -> bool:
+	if receipt.get("superseded") == true:
+		return true
+	if not receipt.has("grant_retry_at_ms"):
+		return false
+	return (
+		receipt["actor_identifier"] != anonymous_id
+		or receipt["kind"] != "anon"
+		or not has_publishable_key
+	)
+
+
+static func grant_retry_skipped(
+	receipt: Dictionary, held: Dictionary, eligible: bool, now_ms: int
+) -> bool:
+	if not receipt.has("grant_retry_at_ms"):
+		return false
+	return (
+		not eligible
+		or held.has(receipt["idempotency_key"])
+		or int(receipt["grant_retry_at_ms"]) > now_ms
+	)
+
+
+static func receipt_emits_kind(receipt: Dictionary, config_enabled: bool) -> bool:
+	if receipt.has("grant_retry_at_ms"):
+		return receipt["grant_emitted_kind"] == true
+	return config_enabled
+
+
+static func supersede_deferred_grants(entries: Array) -> Array:
+	var out: Array = []
+	for existing: Dictionary in entries:
+		if not existing.has("grant_retry_at_ms"):
+			out.append(existing)
+	return out
+
+
+static func outbox_has_unsettled(entries: Array) -> bool:
+	for entry: Dictionary in entries:
+		if entry.get("superseded") != true:
+			return true
+	return false
+
+
+static func defer_current_grant_entry(
+	entries: Array, receipt: Dictionary, emit_kind: bool, now_ms: int, hint: int, jitter: float
+) -> Array:
+	if receipt["kind"] != "anon" or not receipt_is_pure_grant(receipt) or entries.is_empty():
+		return []
+	var idx := entries.size() - 1
+	var current: Dictionary = entries[idx]
+	if (
+		current["idempotency_key"] != receipt["idempotency_key"]
+		or current.get("superseded") == true
+	):
+		return []
+	var attempt := int(current.get("grant_retry_attempt", 0))
+	var seconds := minf(3600.0, 60.0 * pow(2.0, attempt) * (1.0 + jitter))
+	if hint > 0:
+		seconds = maxf(seconds, minf(86400.0, float(hint)))
+	var updated := entries.duplicate()
+	var copy := current.duplicate()
+	copy["grant_retry_at_ms"] = now_ms + int(floor(seconds * 1000.0))
+	copy["grant_retry_attempt"] = mini(6, attempt + 1)
+	copy["grant_emitted_kind"] = receipt_emits_kind(current, emit_kind)
+	updated[idx] = copy
+	return updated
 
 
 static func _receipt_seq(value: Variant) -> int:

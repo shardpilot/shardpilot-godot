@@ -33,14 +33,17 @@ func pause(session_id: String, active: bool, sample: Array[int]) -> void:
 	_paused_ticks_ms = sample[1]
 
 
-func deadline(session_id: String, active: bool, sample: Array[int], timeout_ms: int) -> int:
-	if not active or _paused_id == "" or _paused_id != session_id:
-		return -1
+static func elapsed_ms(sample: Array[int], paused_unix: int, paused_ticks: int) -> int:
 	# Monotonic time covers clock corrections while running; wall time also
 	# covers suspension on platforms whose monotonic clock stops in sleep.
 	# Neither proves suspended elapsed time across a backward wall correction.
-	var elapsed := maxi(sample[0] - _paused_unix_ms, sample[1] - _paused_ticks_ms)
-	if elapsed < timeout_ms:
+	return maxi(sample[0] - paused_unix, sample[1] - paused_ticks)
+
+
+func deadline(session_id: String, active: bool, sample: Array[int], timeout_ms: int) -> int:
+	if not active or _paused_id == "" or _paused_id != session_id:
+		return -1
+	if elapsed_ms(sample, _paused_unix_ms, _paused_ticks_ms) < timeout_ms:
 		return -1
 	return maxi(_greatest_ms, mini(_paused_unix_ms + timeout_ms, sample[0]))
 

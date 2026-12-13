@@ -96,7 +96,7 @@ A new attempt gets its own identity fence; late or repeated callbacks cannot
 replace a token or clear the new attempt. The main loop must keep advancing.
 
 Without either ingest credential, init returns `auth_required`. Supplying
-both returns `auth_mode_conflict` unless remote config or client Promotions
+both returns `auth_mode_conflict` unless remote config, client Promotions or native client checkout
 is enabled. In that case the token provider authenticates analytics ingest.
 Other endpoints use their own credentials.
 
@@ -104,8 +104,8 @@ Other endpoints use their own credentials.
   ingest JWT cannot authenticate it. With `remote_config_enabled: true`, a
   `publishable_key` is required even in Mode B (`remote_config_publishable_key_required`
   otherwise), and configuring both credentials becomes valid: the
-  `token_provider` keeps the ingest Bearer, the `publishable_key` authenticates only
-  the remote-config fetch and any enabled Promotions lineup fetch. Configure `workspace_key` and `environment_key` using
+  `token_provider` keeps the ingest Bearer. The `publishable_key` authenticates
+  remote config, Promotions lineup and purchase reference requests. Configure `workspace_key` and `environment_key` using
   workspace/environment keys. The route is always
   `/config/v1/{workspace_key}/{environment_key}`; only Granted sends the SDK
   anonymous ID in `X-ShardPilot-Anonymous-Id`.
@@ -127,6 +127,7 @@ Other endpoints use their own credentials.
 |---|---|---|
 | `app_url` | absent | Application base URL for remote config and Promotions. Promotions requires an HTTPS origin. Enable each feature explicitly. |
 | `promotions_enabled` | `false` | Enable store lineup and creative fetches on a client. Requires `app_url`, `app_version` and the publishable key for a supported store. |
+| `purchase_reference_enabled` | `false` | Allow explicit [purchase reference](#purchase-references) requests from a native client with a publishable key. |
 | `promotions_store` | platform | Defaults to `app_store` on iOS or `google_play` on Android. Set one of these explicitly for another platform. |
 | `promotions_placements` | `[]` | Request up to 20 distinct placement keys. An empty array sends no placement filter. |
 | `remote_config_enabled` | `false` | Enable remote-config fetches and typed getters. Requires `app_url` and `publishable_key`; no fallback to `ingest_url`. |
@@ -157,6 +158,14 @@ Other endpoints use their own credentials.
 | `crash_session_max_reports` | `100` | Per-session cap on non-fatal crash reports (int ≥ 1). |
 | `crash_locals_enabled` | `false` | Opt-in locals capture on crash backtraces (release exports additionally need the `always_track_local_variables` project setting). See [crash.md](crash.md). |
 | `crash_log_tail_enabled` | `false` | Attach a bounded `user://logs/godot.log` tail to abnormal-termination reports. See [crash.md](crash.md). |
+
+## Purchase references
+
+With analytics consent for this installation, call `ShardPilot.fetch_purchase_reference(callback)` before checkout. The Dictionary reports admission. The callback receives `ok`, `reference` and `error`, including immediate refusals.
+On success, pass the UUID unchanged as App Store `appAccountToken` or Google Play `obfuscatedAccountId`. Clear any previous store value before a new checkout. A reference cannot prove payment.
+
+`ShardPilot.get_purchase_reference()` returns the current in-memory value or `""`. An `offline` failure preserves the previous value. A new consent decision, identity change, shutdown or other failure clears it.
+Requests never retry automatically. If `consent_required` is returned, check that the installation's grant was recorded before requesting again. A refused grant can remain in the consent queue. Other errors are `disabled`, `not_initialized` and `unavailable` (including Web exports and token-only clients).
 
 ## Promotions
 
@@ -205,6 +214,15 @@ Report a visible card with `report_promotion_shown(card, context)`. Use
 `open_promotion_store(card, context)` for the SDK-built listing URL and click
 report, or `report_promotion_clicked(card, context)` for a host-handled click.
 Call `report_promotion_closed(card)` when that display closes.
+
+If the SDK cannot save a required frequency counter, both click methods
+return `false` before reporting the click or opening a store. Keep the
+displayed card to retry after storage recovers. A successful retry starts
+the configured rest period. A host-handled click still records rest for the
+displayed card after the lineup needs refreshing. Store navigation requires
+a current match. For an interstitial, time spent asleep counts
+toward the session timeout even when analytics consent is absent. A shorter
+interruption keeps the current session cap.
 
 The SDK revalidates the lineup after five minutes in the foreground, honors
 server retry delays, and uses verified data only through its offline limit.

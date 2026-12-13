@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.8.0-alpha
+
+- Native clients can request an optional purchase reference for App Store or
+  Google Play checkout after the installation's analytics grant is recorded.
+- A durable anonymous grant refused because a verified credential is required
+  can retry on a later launch. A newer decision supersedes the pending grant.
+- Promotion clicks remain retryable after a failed counter write. Interstitial
+  timeouts now include time spent asleep.
+- Event batches, crash reports and consent receipts retry after an HTTP 404
+  or 421 without a ShardPilot error code, preserving delivery IDs and age limits.
+
 ## v0.7.0-alpha
 
 - Added store-specific Promotions lineup revalidation and a bounded cache of

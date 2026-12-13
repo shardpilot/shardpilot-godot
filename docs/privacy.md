@@ -218,17 +218,14 @@ The outbox:
   (`grant_receipt_pending_dispatch`) — released on dispatch, never on
   acknowledgment.
 
-**What the server accepts from a publishable key (Mode A).** The ingest
-service records **denial** receipts for the key's own scope. A **grant**
-receipt posted with the publishable key is rejected `403` with the distinct
-code `consent_grant_requires_verified_credential` and terminally dropped
-(surfaced via diagnostics; the local pipeline still opens): a public key can
-safely deny its own actor's analytics but cannot vouch for a grant.
-Consequence to plan for: once a denial is recorded server-side, a later SDK
-grant re-opens the **local** pipeline, but the server keeps suppressing that
-actor's events (`suppressed_no_consent`) until a trusted-path grant lands.
-Mode B receipts — verified-subject-keyed, dispatched under the session JWT —
-are themselves verified-credential writes.
+**Publishable-key receipts.** Denials apply within the key's scope. The service
+can also accept anonymous grants when enabled. If it requires verification,
+an HTTP 403 with `error.code` equal to `forbidden` and the single detail
+`categories` / `consent_grant_requires_verified_credential` can defer the
+current installation's durable analytics grant. The SDK preserves the original
+receipt for a later launch with bounded backoff and respects `Retry-After`
+up to 24 hours. A newer decision supersedes it. A local grant alone cannot
+establish server consent or authorize a purchase reference.
 
 **Category snapshots.** Under the default legitimate-interest posture a
 receipt's category map is exactly `{analytics: <bool>}`. When the host
@@ -236,10 +233,9 @@ declares `crash_consent_posture: "diagnostics_category"`, receipts carry the
 actor's complete known state — `analytics` plus `diagnostics` (the crash
 plane's persisted opt-out state at receipt build). On a publishable-key
 dispatch of such a receipt the wire map is bounded to the known-false
-categories (an included known-true value would 403 the whole receipt and
-lose the denial with it; the stored entry always keeps the complete
-snapshot); a pure all-true grant is sent complete and receives the
-documented 403 above. A crash-plane opt-out flip does **not** itself enqueue
+categories so the denial can be recorded even when grants require verification.
+The stored entry keeps the full snapshot. A pure all-true grant is sent
+complete. A crash-plane opt-out flip does **not** itself enqueue
 a receipt.
 
 ## Crash reporting

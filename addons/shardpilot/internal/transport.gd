@@ -20,6 +20,7 @@ extends RefCounted
 
 const Compression := preload("res://addons/shardpilot/internal/compression.gd")
 const HttpDate := preload("res://addons/shardpilot/internal/http_date.gd")
+const JsonMembers := preload("res://addons/shardpilot/internal/json_members.gd")
 const Version := preload("res://addons/shardpilot/version.gd")
 const SDK_IDENTITY := "godot/" + Version.SDK_VERSION
 
@@ -241,6 +242,7 @@ func _deliver(entry: Dictionary, response: Dictionary) -> void:
 ##                    the CLIENT's call: Mode B re-mints, Mode A terminal)
 ##   2xx           -> ok
 ##   status 0      -> "http_0" transient (network error / timeout)
+##   404 / 421     -> "transient_<status>" without a typed error code
 ##   429           -> "transient_429" + parsed Retry-After seconds
 ##   >= 500        -> "transient_<status>" + Retry-After passed through
 ##                    EXACTLY like 429 (the strict-consent mode-unknown lane
@@ -285,7 +287,11 @@ static func classify(status: int, headers: Dictionary, body: String) -> Dictiona
 		result["retry_after_seconds"] = parse_retry_after(headers)
 	else:
 		result["code"] = "http_%d" % status
-	var envelope := parse_error_envelope(body)
+	var routing_status := status == 404 or status == 421
+	var envelope := parse_error_envelope(body, routing_status)
+	if routing_status and envelope["code"] == "":
+		result["code"] = "transient_%d" % status
+		result["retryable"] = true
 	result["error_code"] = envelope["code"]
 	result["error_message"] = envelope["message"]
 	result["detail_codes"] = envelope["detail_codes"]
@@ -317,7 +323,7 @@ static func parse_retry_after(headers: Dictionary, now_seconds: float = -1.0) ->
 
 ## Parse the { error: { code, message, details: [{code, ...}] } } envelope
 ## from a non-2xx body. Only server-returned fields are read; never throws.
-static func parse_error_envelope(body: String) -> Dictionary:
+static func parse_error_envelope(body: String, typed_code_only: bool = false) -> Dictionary:
 	var out := {"code": "", "message": "", "detail_codes": []}
 	if body == "":
 		return out
@@ -328,13 +334,99 @@ static func parse_error_envelope(body: String) -> Dictionary:
 	if not (error_obj is Dictionary):
 		return out
 	var error_dict := error_obj as Dictionary
-	out["code"] = _diag_field(error_dict.get("code"))
+	var code: Variant = error_dict.get("code")
+	if code is String or not typed_code_only:
+		out["code"] = _diag_field(code)
 	out["message"] = _diag_field(error_dict.get("message"))
 	if error_dict.get("details") is Array:
 		for detail: Variant in error_dict["details"]:
 			if detail is Dictionary and _diag_field((detail as Dictionary).get("code")) != "":
 				out["detail_codes"].append(_diag_field((detail as Dictionary).get("code")))
 	return out
+
+
+static func is_anonymous_grant_refusal(body: String) -> bool:
+	if body == "" or body.length() > 65536:
+		return false
+	var json := JSON.new()
+	if json.parse(body) != OK or not (json.data is Dictionary):
+		return false
+	if JsonMembers.ambiguous(body, false, 16) or not _valid_json_numbers(body):
+		return false
+	var err_val: Variant = (json.data as Dictionary).get("error")
+	if not (err_val is Dictionary):
+		return false
+	var err := err_val as Dictionary
+	if not (err.get("code") is String) or err["code"] != "forbidden":
+		return false
+	var details: Variant = err.get("details")
+	if not (details is Array) or (details as Array).size() != 1:
+		return false
+	var first: Variant = (details as Array)[0]
+	if not (first is Dictionary):
+		return false
+	var item := first as Dictionary
+	return (
+		item.get("field") is String
+		and item["field"] == "categories"
+		and item.get("code") is String
+		and item["code"] == "consent_grant_requires_verified_credential"
+	)
+
+
+static func _valid_json_numbers(body: String) -> bool:
+	var rx := RegEx.create_from_string("^-?(0|[1-9][0-9]*)(\\.[0-9]+)?([eE][+-]?[0-9]+)?$")
+	var i := 0
+	var n := body.length()
+	while i < n:
+		var ch := body[i]
+		if ch == '"':
+			i += 1
+			while i < n and body[i] != '"':
+				i += 2 if body[i] == "\\" else 1
+			i += 1
+			continue
+		if ch in ["-", "+", "."] or (ch >= "0" and ch <= "9"):
+			var start := i
+			while i < n and body[i] not in [" ", "\t", "\r", "\n", ",", "}", "]"]:
+				i += 1
+			if rx.search(body.substr(start, i - start)) == null:
+				return false
+			continue
+		i += 1
+	return true
+
+
+static func defer_anonymous_grant(
+	client: Variant, result: Dictionary, receipt: Dictionary, used_publishable: bool
+) -> bool:
+	var eligible: bool = (
+		result["status"] == 403
+		and used_publishable
+		and not result.get("truncated", false)
+		and receipt["actor_identifier"] == client.anonymous_id
+		and client.consent_state == "granted"
+		and not client._consent_unreadable_imposed
+		and not client._consent_outbox_unreadable
+		and is_anonymous_grant_refusal(str(result.get("body", "")))
+		and client._storage.durable_backend_available()
+	)
+	if not eligible:
+		return false
+	var now_ms: int = client._clock.unix_ms()
+	var hint := parse_retry_after(result.get("headers", {}), now_ms / 1000.0)
+	var emit_kind: bool = client.config["consent_kind_emission_enabled"] == true
+	var deferred: Array = client._storage.defer_current_grant_entry(
+		client._outbox, receipt, emit_kind, now_ms, hint, client._rng.randf()
+	)
+	if deferred.is_empty():
+		return false
+	client._outbox = deferred
+	client._consent_held_grants[receipt["idempotency_key"]] = true
+	client._consent_backoff_attempt = 0
+	client._persist_consent_outbox()
+	client.try_send_consent_outbox()
+	return true
 
 
 ## Coerce a server-supplied diagnostic field to a safe string (a malformed

@@ -78,6 +78,7 @@ const MAX_SNAPSHOT_DEPTH := 4
 ## All host configuration keys. Admission precedes null-value normalization,
 ## so misspelled and removed keys are refused even when their value is null.
 const _CONFIG_KEYS: Array[String] = [
+	"purchase_reference_enabled",
 	"promotions_enabled",
 	"promotions_store",
 	"promotions_placements",
@@ -119,6 +120,7 @@ const _CONFIG_KEYS: Array[String] = [
 ]
 
 const _BOOL_KEYS: Array[String] = [
+	"purchase_reference_enabled",
 	"promotions_enabled",
 	"remote_config_enabled",
 	"spool_enabled",
@@ -149,6 +151,7 @@ var initialized := false
 var consent_state := CONSENT_UNKNOWN
 var user_id := ""
 var anonymous_id := ""
+var purchase_epoch := 0
 var stats: Dictionary = {}
 var promotions: Promotions
 var promotion_counters: Promotions.Counters
@@ -210,6 +213,7 @@ var _publish_backoff_attempt := 0
 ## retries independently of the events plane.
 var _outbox: Array = []
 var _outbox_dirty := false
+var _consent_held_grants: Dictionary = {}
 ## The identity-persist chain (denial marker ->
 ## record -> marker removal) is owed a re-run — armed when any chain step
 ## fails, retried at every dispatch point (init consolidation,
@@ -441,14 +445,13 @@ func _validate_auth(source: Dictionary) -> String:
 		return "invalid_publishable_key"
 	var has_provider: bool = source.get("token_provider") is Callable
 	var has_key: bool = source.get("publishable_key") is String and source["publishable_key"] != ""
-	var has_remote_config: bool = (
-		source.get("remote_config_enabled") is bool and source["remote_config_enabled"]
-	)
+	var has_remote_config := is_same(source.get("remote_config_enabled"), true)
 	var error := ""
-	var needs_promotions: bool = (
-		source.get("promotions_enabled", false) and source.get("source", "client") == "client"
-	)
-	if has_provider and has_key and not has_remote_config and not needs_promotions:
+	var client := is_same(source.get("source", "client"), "client")
+	var needs_promotions: bool = source.get("promotions_enabled", false) and client
+	var checkout := is_same(source.get("purchase_reference_enabled"), true)
+	var native_checkout := checkout and client and not OS.has_feature("web")
+	if has_provider and has_key and not (has_remote_config or needs_promotions or native_checkout):
 		error = "auth_mode_conflict"
 	elif not has_provider and not has_key:
 		error = "auth_required"
@@ -506,6 +509,7 @@ func _normalize_values(source: Dictionary) -> String:
 		"ingest_url": (source["ingest_url"] as String).rstrip("/"),
 		"app_url": null,
 		"remote_config_enabled": source.get("remote_config_enabled", false),
+		"purchase_reference_enabled": source.get("purchase_reference_enabled", false),
 		"crash_url": null,
 		"crash_key": source.get("crash_key"),
 		"token_provider": source.get("token_provider"),
@@ -1349,6 +1353,7 @@ func identify(new_user_id: Variant) -> Dictionary:
 		# work is still undrained, so it can never strand a previous user's
 		# envelopes under the next session's mint.
 		_invalidate_cached_token()
+	purchase_epoch += int(subject != user_id)
 	user_id = subject
 	if _mode_b():
 		if not _consent_unreadable_imposed:
@@ -1417,6 +1422,7 @@ func set_anonymous_id(new_anonymous_id: Variant) -> Dictionary:
 		# the next publish mints one bound to the new anon.
 		_invalidate_cached_token()
 	if rotated_to != previous:
+		purchase_epoch += 1
 		# The crash plane's armed sentinel snapshots the crash ACTOR; a
 		# rotation moves the current launch under a new actor and the
 		# snapshot follows it durably, exactly like the session-id stamp
@@ -1689,7 +1695,7 @@ func _apply_denial_cleanup() -> bool:
 ## (parked ones included — they are retained records) or an owed durable
 ## rewrite.
 func consent_outbox_pending() -> bool:
-	return not _outbox.is_empty() or _outbox_dirty
+	return Storage.outbox_has_unsettled(_outbox) or _outbox_dirty
 
 
 ## True while the durable outbox retains an analytics-GRANT
@@ -1712,6 +1718,8 @@ func grant_receipt_pending_dispatch() -> bool:
 ## cannot present that identity; it unparks when a Mode B session whose
 ## subject matches authenticates, or the host discards it explicitly.
 func _receipt_parked(receipt: Dictionary) -> bool:
+	if Storage.grant_retry_parked(receipt, anonymous_id, config["publishable_key"] != ""):
+		return true
 	if receipt["kind"] != KIND_USER_VERIFIED:
 		return false
 	return not (_mode_b() and user_id == receipt["actor_identifier"])
@@ -1874,7 +1882,7 @@ func _enqueue_receipt(receipt: Dictionary) -> bool:
 	# Append via a fresh array: the mirror may alias the storage shadow's
 	# list (persist adopts the saved list), and an in-place append would
 	# mutate that shadow ahead of — and regardless of — the durable write.
-	var appended := _outbox.duplicate()
+	var appended := Storage.supersede_deferred_grants(_outbox)
 	appended.append(receipt)
 	_outbox = appended
 	_persist_consent_outbox()
@@ -2051,10 +2059,19 @@ func try_send_consent_outbox() -> bool:
 
 
 func _next_dispatchable_receipt_index() -> int:
+	var ok_grant := (
+		consent_state == CONSENT_GRANTED
+		and not _consent_unreadable_imposed
+		and not _consent_outbox_unreadable
+	)
+	var now_ms := _clock.unix_ms()
 	for i in range(_outbox.size()):
 		var parked := _receipt_parked(_outbox[i])
 		_outbox[i]["parked"] = parked
-		if not parked:
+		if (
+			not parked
+			and not Storage.grant_retry_skipped(_outbox[i], _consent_held_grants, ok_grant, now_ms)
+		):
 			return i
 	return -1
 
@@ -2106,7 +2123,7 @@ func _receipt_wire_payload(receipt: Dictionary) -> Dictionary:
 		"decided_at": receipt["decided_at"],
 		"idempotency_key": receipt["idempotency_key"],
 	}
-	if config["consent_kind_emission_enabled"] != true:
+	if not Storage.receipt_emits_kind(receipt, config["consent_kind_emission_enabled"] == true):
 		# Escape hatch (default-ON per the 2026-07-21 owner decision): strip
 		# the kind field from the wire only — the stored receipt keeps it,
 		# and kind-driven credential selection/parking are unaffected.
@@ -2136,6 +2153,9 @@ func _on_consent_result(result: Dictionary, receipt: Dictionary, used_publishabl
 		# clear a cached Mode B token that was never on this request.
 		_token = ""
 		_token_expires_at_ms = -1
+	if Transport.defer_anonymous_grant(self, result, receipt, used_publishable):
+		purchase_epoch += 1
+		return
 	if _retryable_failure(result, _mode_b() and not used_publishable):
 		# The receipt stays at the head for the next dispatch point. A 401 is
 		# an auth problem, not backpressure — never deferred (a minted-token
@@ -2429,11 +2449,10 @@ func _resolve_session_boundary(replace: bool) -> Dictionary:
 
 func session_backgrounded(sample: Array[int] = []) -> void:
 	if config["source"] == "client":
+		var captured := session_clock_sample() if sample.is_empty() else sample
 		if promotions != null:
-			promotions.display.pause(_clock.ticks_ms() if sample.is_empty() else sample[1])
-		_session_lifecycle.pause(
-			_session_id, _session_active, session_clock_sample() if sample.is_empty() else sample
-		)
+			promotions.display.pause(captured)
+		_session_lifecycle.pause(_session_id, _session_active, captured)
 
 
 func session_resumed() -> Dictionary:
@@ -2445,7 +2464,7 @@ func session_resumed() -> Dictionary:
 		_session_lifecycle.foreground()
 		if promotions != null:
 			promotions.display.resume(
-				_clock.ticks_ms(), maxi(1, ceili(config.session_timeout_seconds * 1000))
+				session_clock_sample(), maxi(1, ceili(config.session_timeout_seconds * 1000))
 			)
 	return resolved
 

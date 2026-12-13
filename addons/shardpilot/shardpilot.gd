@@ -37,6 +37,7 @@ const _VERSION := preload("res://addons/shardpilot/version.gd")
 const _CLIENT := preload("res://addons/shardpilot/internal/client.gd")
 const _PROGRESSION := preload("res://addons/shardpilot/internal/progression.gd")
 const _TRANSPORT := preload("res://addons/shardpilot/internal/transport.gd")
+const _PURCHASE := preload("res://addons/shardpilot/internal/purchase_reference.gd")
 const _WORKER := preload("res://addons/shardpilot/internal/worker.gd")
 
 const NOT_INITIALIZED := "not_initialized"
@@ -60,6 +61,7 @@ const _CAPABILITIES: Array[String] = [
 var crash: ShardPilotCrash = ShardPilotCrash.new()
 
 var _client: _CLIENT = null
+var _purchase := _PURCHASE.new()
 ## Worker runtime (null on the single-threaded poll driver).
 var _runtime: _WORKER = null
 
@@ -234,6 +236,8 @@ func _init_with_deps(config: Variant, deps: Dictionary) -> Dictionary:
 		runtime.run_sync(client._activate)
 	else:
 		client._activate()
+	_purchase.close()
+	_purchase = _PURCHASE.new(_purchase_state, deps.get("purchase_transport"))
 	_client = client
 	_runtime = runtime
 	_shutdown_call = {}
@@ -287,6 +291,7 @@ func _deliver_diagnostic(
 ## once per frame).
 func _process(_delta: float) -> void:
 	_reap_abandoned()
+	_purchase.pump()
 	# ⚠ DROPPED BEFORE THE EARLY RETURN, and that placement is the fix. Three
 	# separate sites clear _client -- shutdown, replacement, the exit-tree
 	# path -- so clearing this beside each one is a drift waiting to happen.
@@ -441,6 +446,20 @@ func set_anonymous_id(anonymous_id: Variant) -> Dictionary:
 	if _client == null:
 		return _not_initialized()
 	return _call_core(func() -> Dictionary: return _client.set_anonymous_id(anonymous_id))
+
+
+func _purchase_state() -> Dictionary:
+	return _call_core(_PURCHASE.context.bind(_client))
+
+
+## Requests an anonymous checkout reference. The callback receives the final result.
+func fetch_purchase_reference(callback: Variant = null) -> Dictionary:
+	return _purchase.fetch(callback)
+
+
+## The last reference for the current installation and grant, or an empty string.
+func get_purchase_reference() -> String:
+	return _purchase.value()
 
 
 func get_anonymous_id() -> String:
@@ -925,6 +944,7 @@ func shutdown(timeout_seconds: Variant = 10.0) -> Dictionary:
 		return {"ok": false, "error": "invalid_timeout_seconds"}
 	var operation := {"done": false, "result": {}}
 	_shutdown_call = operation
+	_purchase.close()
 	# The host now owns the awaited shutdown, including when it starts inside
 	# a provider called by the synchronous quit window.
 	_release_quit_flush_takeover()
@@ -1178,6 +1198,7 @@ func _lifecycle_persist(deadline_ms: int, reason: String) -> void:
 ## Actual tree teardown performs one bounded disk-only terminal drain,
 ## including final-frame host work, then stops or abandons the runtime.
 func _teardown_backstop() -> void:
+	_purchase.close()
 	if _client != null:
 		_lifecycle_persist(_drain_deadline_quit_ms, "quit")
 	_teardown_runtime()

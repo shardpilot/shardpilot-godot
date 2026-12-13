@@ -1,6 +1,6 @@
 # ShardPilot Godot SDK
 
-Pure-GDScript SDK v0.7.0-alpha for consent-first analytics, remote config,
+Pure-GDScript SDK v0.8.0-alpha for consent-first analytics, remote config,
 Promotions, and crash reporting. Requires **Godot 4.5** or later. See [version.gd](addons/shardpilot/version.gd)
 for the SDK version and supported engine minors, and the [changelog](CHANGELOG.md)
 for release notes.
@@ -61,6 +61,15 @@ func _on_analytics_declined() -> void:
 Run the scene and choose **Allow**. Open **Data → DebugView** and select the
 same app and environment. Find `quickstart.completed` and check for an accepted
 verdict.
+
+## Attach a purchase reference
+
+With a publishable key and `purchase_reference_enabled` set to `true`, call
+`ShardPilot.fetch_purchase_reference(callback)` before native checkout.
+Pass the returned UUID to App Store `appAccountToken` or Google Play
+`obfuscatedAccountId`. If you receive `consent_required`, check the
+installation's recorded analytics grant. See [purchase references](docs/configuration.md#purchase-references)
+and [consent delivery](docs/privacy.md).
 
 ## Show promotions
 
