@@ -131,6 +131,8 @@ func _init(config: Dictionary, deps: Dictionary) -> void:
 	_storage = deps["storage"]
 	_clock = deps["clock"]
 	_transport = deps["transport"]
+	if _transport.has_method("set_clock"):
+		_transport.set_clock(_clock)
 	_identity = deps["identity"]
 	_consent_granted = deps["consent_granted"]
 	if deps.get("host_invoke") is Callable:
@@ -429,7 +431,7 @@ func fetch(callback: Variant) -> Dictionary:
 	var scope_key := _scope_for(client_id)
 	var cache: Variant = _load_cache(client_id)
 	var cooldown_until := int(_cooldowns.get(scope_key, -1))
-	if cooldown_until >= 0 and _clock.unix_ms() < cooldown_until:
+	if cooldown_until >= 0 and _clock.ticks_ms() < cooldown_until:
 		# Inside THIS scope's 429 cooldown an explicit fetch does
 		# not touch the network — the outcome is the cache-served
 		# transient_429, by design indistinguishable from a live 429 (go
@@ -455,7 +457,7 @@ func fetch(callback: Variant) -> Dictionary:
 		"method": "GET",
 		"headers": headers,
 		"body": "",
-		"timeout_seconds": float(_config.get("http_timeout_seconds", 2.0)),
+		"timeout_seconds": float(_config.get("http_timeout_seconds", 15.0)),
 	}
 	var context := {
 		"client_id": client_id, "denial_epoch": _denial_epoch, "scope": scope_key, "cache": cache
@@ -552,7 +554,7 @@ func _arm_cooldown(scope_key: String, retry_after_seconds: int) -> void:
 		seconds = RETRY_AFTER_FLOOR_SECONDS
 	if seconds > RETRY_AFTER_CLAMP_SECONDS:
 		seconds = RETRY_AFTER_CLAMP_SECONDS
-	var deadline := _clock.unix_ms() + seconds * 1000
+	var deadline := _clock.ticks_ms() + seconds * 1000
 	if deadline > int(_cooldowns.get(scope_key, -1)):
 		_cooldowns[scope_key] = deadline
 

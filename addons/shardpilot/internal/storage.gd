@@ -86,6 +86,7 @@ const MAX_PENDING_CRASH_TOTAL_BYTES := 393216
 ## deadline: one day, matching the analytics publish deferral.
 const PENDING_CRASH_TTL_MS := 604800000
 const PENDING_CRASH_RETRY_AFTER_CLAMP_MS := 86400000
+const GRANT_RETRY_MAX_WAIT_MS := 86400000
 
 ## Consent-receipt outbox cap (FIFO, deliberately NO TTL: an undelivered
 ## receipt is retried until acknowledged; retention is storage-bounded, never
@@ -1561,10 +1562,11 @@ static func grant_retry_skipped(
 ) -> bool:
 	if not receipt.has("grant_retry_at_ms"):
 		return false
+	var retry_at := int(receipt["grant_retry_at_ms"])
 	return (
 		not eligible
 		or held.has(receipt["idempotency_key"])
-		or int(receipt["grant_retry_at_ms"]) > now_ms
+		or (retry_at > now_ms and retry_at <= now_ms + GRANT_RETRY_MAX_WAIT_MS)
 	)
 
 
@@ -1803,6 +1805,8 @@ func _read_pending_state(scope: Dictionary, now_ms: int) -> Dictionary:
 	)
 	var reserve := int(raw_reserve) if raw_reserve is int or raw_reserve is float else -1
 	if reserve <= now_ms or reserve > now_ms + PENDING_CRASH_RETRY_AFTER_CLAMP_MS:
+		if reserve > 0:
+			changed = true
 		reserve = -1
 	return {
 		"items": items,

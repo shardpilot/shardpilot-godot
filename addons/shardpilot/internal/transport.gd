@@ -18,6 +18,7 @@ extends RefCounted
 ## Worker-thread ownership and the bounded drain handoff are
 ## wired in the runtime phase; this file is thread-agnostic.
 
+const Clock := preload("res://addons/shardpilot/internal/clock.gd")
 const Compression := preload("res://addons/shardpilot/internal/compression.gd")
 const HttpDate := preload("res://addons/shardpilot/internal/http_date.gd")
 const JsonMembers := preload("res://addons/shardpilot/internal/json_members.gd")
@@ -43,13 +44,20 @@ const ROUTE_EVENTS_BATCH := "/v1/events:batch"
 const ROUTE_CONSENT := "/v1/consent"
 
 var _driver: RefCounted
+var _clock: RefCounted = null
 var _queue: Array = []
 var _active: Variant = null
 var _delivering: Array = []
 
 
-func _init(driver: RefCounted = null) -> void:
+func _init(driver: RefCounted = null, clock: RefCounted = null) -> void:
 	_driver = driver if driver != null else HttpDriver.new()
+	_clock = clock
+
+
+## Bind the shared SDK clock so every reply updates server-time offset from Date.
+func set_clock(clock: RefCounted) -> void:
+	_clock = clock
 
 
 ## Only a driver with a final veto can defer the first attempt until submission.
@@ -119,7 +127,7 @@ static func _base_request(
 			"X-ShardPilot-SDK": SDK_IDENTITY,
 		},
 		"body": JSON.stringify(payload),
-		"timeout_seconds": float(config.get("http_timeout_seconds", 2.0)),
+		"timeout_seconds": float(config.get("http_timeout_seconds", 15.0)),
 	}
 
 
@@ -219,7 +227,14 @@ func _deliver(entry: Dictionary, response: Dictionary) -> void:
 	var headers: Dictionary = response.get("headers", {})
 	var body := str(response.get("body", ""))
 	var truncated: bool = response.get("truncated", false) == true
-	var result := classify(status, headers, "" if truncated else body)
+	var now_seconds := -1.0
+	if _clock != null:
+		var observe_date: bool = entry["request"].get("observe_server_date", true) == true
+		if observe_date and _clock.has_method("observe_server_date"):
+			_clock.call("observe_server_date", headers)
+		if _clock.has_method("server_unix_ms"):
+			now_seconds = float(_clock.call("server_unix_ms")) / 1000.0
+	var result := classify(status, headers, "" if truncated else body, now_seconds)
 	result["headers"] = headers
 	result["body"] = body
 	if entry["request"].get("response_bytes", false):
@@ -254,7 +269,9 @@ func _deliver(entry: Dictionary, response: Dictionary) -> void:
 ## Non-2xx bodies are parsed for the { error: { code, message, details } }
 ## envelope so callers can distinguish server error codes. A truncated
 ## body is never parsed.
-static func classify(status: int, headers: Dictionary, body: String) -> Dictionary:
+static func classify(
+	status: int, headers: Dictionary, body: String, now_seconds: float = -1.0
+) -> Dictionary:
 	var result := {
 		"ok": false,
 		"code": "",
@@ -280,11 +297,11 @@ static func classify(status: int, headers: Dictionary, body: String) -> Dictiona
 	elif status == 429:
 		result["code"] = "transient_429"
 		result["retryable"] = true
-		result["retry_after_seconds"] = parse_retry_after(headers)
+		result["retry_after_seconds"] = parse_retry_after(headers, now_seconds)
 	elif status >= 500:
 		result["code"] = "transient_%d" % status
 		result["retryable"] = true
-		result["retry_after_seconds"] = parse_retry_after(headers)
+		result["retry_after_seconds"] = parse_retry_after(headers, now_seconds)
 	else:
 		result["code"] = "http_%d" % status
 	var routing_status := status == 404 or status == 421
@@ -304,7 +321,9 @@ static func classify(status: int, headers: Dictionary, body: String) -> Dictiona
 static func parse_retry_after(headers: Dictionary, now_seconds: float = -1.0) -> int:
 	var value: Variant = null
 	for key: Variant in headers:
-		if key is String and (key as String).to_lower() == "retry-after":
+		if not (key is String):
+			continue
+		if (key as String).to_lower() == "retry-after" and value == null:
 			value = headers[key]
 			break
 	if value is int:
@@ -318,6 +337,9 @@ static func parse_retry_after(headers: Dictionary, now_seconds: float = -1.0) ->
 		var seconds := text.to_int()
 		return seconds if seconds >= 0 else -1
 	var now := Time.get_unix_time_from_system() if now_seconds < 0.0 else now_seconds
+	var server_epoch := Clock.parse_server_epoch_seconds(headers, now)
+	if server_epoch >= 0:
+		now = float(server_epoch)
 	return HttpDate.delay_seconds(text, now)
 
 
@@ -414,7 +436,8 @@ static func defer_anonymous_grant(
 	if not eligible:
 		return false
 	var now_ms: int = client._clock.unix_ms()
-	var hint := parse_retry_after(result.get("headers", {}), now_ms / 1000.0)
+	var server_seconds := float(client._clock.server_unix_ms()) / 1000.0
+	var hint := parse_retry_after(result.get("headers", {}), server_seconds)
 	var emit_kind: bool = client.config["consent_kind_emission_enabled"] == true
 	var deferred: Array = client._storage.defer_current_grant_entry(
 		client._outbox, receipt, emit_kind, now_ms, hint, client._rng.randf()
@@ -492,7 +515,7 @@ class HttpDriver:
 		_request_started = false
 		_response_status = 0
 		_response_headers = {}
-		var timeout := float(request.get("timeout_seconds", 2.0))
+		var timeout := float(request.get("timeout_seconds", 15.0))
 		_deadline_ticks_ms = Time.get_ticks_msec() + int(timeout * 1000.0)
 		var url := _parse_url(str(request.get("url", "")))
 		if url == null:

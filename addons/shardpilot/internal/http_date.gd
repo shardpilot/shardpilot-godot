@@ -13,9 +13,9 @@ const FORMATS := [
 ]
 
 
-## A date is an absolute instant, not a duration. Round a positive remainder
-## up so the whole-second deferral never precedes the server's instant.
-static func delay_seconds(text: String, now: float) -> int:
+## Parse an HTTP-date (IMF-fixdate, RFC 850, or asctime) into UTC Unix seconds,
+## or -1 when invalid. `now` anchors RFC 850 two-digit year expansion.
+static func parse_epoch_seconds(text: String, now: float) -> int:
 	if not is_finite(now):
 		return -1
 	for format: String in FORMATS:
@@ -23,11 +23,20 @@ static func delay_seconds(text: String, now: float) -> int:
 		expression.compile("\\A" + format + "\\z")
 		var matched := expression.search(text)
 		if matched != null:
-			return _delay_from_match(matched, now)
+			return _epoch_from_match(matched, now)
 	return -1
 
 
-static func _delay_from_match(matched: RegExMatch, now: float) -> int:
+## A date is an absolute instant, not a duration. Round a positive remainder
+## up so the whole-second deferral never precedes the server's instant.
+static func delay_seconds(text: String, now: float) -> int:
+	var epoch := parse_epoch_seconds(text, now)
+	if epoch < 0:
+		return -1
+	return maxi(0, ceili(float(epoch) - now))
+
+
+static func _epoch_from_match(matched: RegExMatch, now: float) -> int:
 	var fields := {
 		"year": matched.get_string("year").to_int(),
 		"month": MONTHS.find(matched.get_string("month")) + 1,
@@ -44,8 +53,7 @@ static func _delay_from_match(matched: RegExMatch, now: float) -> int:
 	# after validating the date and the rest of the time without normalization.
 	var leap_second: bool = fields.second == 60
 	fields.second = mini(fields.second, 59)
-	var epoch := Time.get_unix_time_from_datetime_dict(fields) + int(leap_second)
-	return maxi(0, ceili(float(epoch) - now))
+	return Time.get_unix_time_from_datetime_dict(fields) + int(leap_second)
 
 
 static func _expand_year(fields: Dictionary, now: float) -> int:

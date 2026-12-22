@@ -26,26 +26,43 @@ func _analytics_entry_expired(_c: Variant, id: String, now: int) -> bool:
 	var ambiguous: Variant = value.get("ambiguous_ms")
 	if not (intake is int) or not (ambiguous is int):
 		return true
-	if intake <= 0 or intake > now or now - intake >= ANALYTICS_INTAKE_AGE_MS:
+	if intake <= 0 or ambiguous < 0 or (ambiguous > 0 and ambiguous < intake):
 		return true
-	return (
-		ambiguous < 0
-		or ambiguous > now
-		or (ambiguous > 0 and ambiguous < intake)
-		or (ambiguous > 0 and now - ambiguous >= ANALYTICS_DEDUP_WINDOW_MS)
-	)
+	# A backward device-clock step never deletes saved events: a stamp ahead of
+	# now counts as now (re-anchored so its TTL still bounds future retries).
+	var effective_intake: int = intake
+	if effective_intake > now:
+		effective_intake = now
+		value["intake_ms"] = now
+	var effective_ambiguous: int = ambiguous
+	if effective_ambiguous > now:
+		effective_ambiguous = now
+		value["ambiguous_ms"] = now
+	if now - effective_intake >= ANALYTICS_INTAKE_AGE_MS:
+		return true
+	return effective_ambiguous > 0 and now - effective_ambiguous >= ANALYTICS_DEDUP_WINDOW_MS
 
 
 func _filter_analytics_age(c: Variant, events: Array) -> Dictionary:
 	var kept: Array = []
 	var expired: Array = []
+	var reanchored := false
 	var now: int = c._clock.unix_ms()
 	for entry: Dictionary in events:
-		if _analytics_entry_expired(c, entry["event_id"], now):
+		var id: String = entry["event_id"]
+		var value: Variant = delivery.get(id)
+		var prev_intake: Variant = value.get("intake_ms") if value is Dictionary else null
+		var prev_amb: Variant = value.get("ambiguous_ms") if value is Dictionary else null
+		if _analytics_entry_expired(c, id, now):
 			expired.append(entry)
 		else:
+			if value is Dictionary:
+				var intake_moved: bool = value.get("intake_ms") != prev_intake
+				var amb_moved: bool = value.get("ambiguous_ms") != prev_amb
+				if intake_moved or amb_moved:
+					reanchored = true
 			kept.append(entry)
-	return {"kept": kept, "expired": expired}
+	return {"kept": kept, "expired": expired, "reanchored": reanchored}
 
 
 func _report_analytics_expiry(c: Variant, events: Array, at_boot: bool = false) -> void:

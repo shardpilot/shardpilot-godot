@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.10.0-alpha
+
+- Raise the default `http_timeout_seconds` from `2.0` to `15.0` across all HTTP planes.
+- Align Mode B token expiry, HTTP-date `Retry-After` delays, and Promotions
+  holdout `resume_at` checks with the server clock learned from HTTP API `Date`
+  headers; freshly minted Mode B tokens go on the wire at least once before
+  local expiry checks apply.
+- Run in-launch retry and backoff waits on a monotonic clock, drop persisted
+  waits longer than 24 hours on relaunch, clamp Promotions `Retry-After`
+  cooldowns to 24 hours, preserve saved analytics events across backward clock
+  jumps, and order stored consent decisions by monotonic sequence first.
+
 ## v0.9.0-alpha
 
 - Send the first admitted event in a client session on the next pump.

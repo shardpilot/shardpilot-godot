@@ -202,8 +202,11 @@ var _memory_seq := 0
 ## window.
 var _resend_backoff_attempt := 0
 var _resend_backoff_until_ms := -1
-## The fatal-reserve window for handled reports this session knows of.
+## Monotonic ticks_ms() deadlines for in-launch Retry-After and fatal-reserve waits.
+var _retry_after_until_ticks := -1
+var _retry_after_disk_ms := -1
 var _reserve_until_ms := -1
+var _reserve_disk_ms := -1
 var _rng: RandomNumberGenerator = null
 
 ## Session sentinel state. Pause posture is lifecycle state, kept
@@ -247,6 +250,8 @@ func _init(client_config: Dictionary, deps: Dictionary) -> void:
 	_clock = deps["clock"]
 	_ids = deps["ids"]
 	_transport = deps["transport"]
+	if _transport.has_method("set_clock"):
+		_transport.set_clock(_clock)
 	_scope = deps["scope"]
 	if deps.get("rng") is RandomNumberGenerator:
 		_rng = deps["rng"]
@@ -1713,8 +1718,8 @@ func resend_pending() -> Dictionary:
 		stats["resend_deferred_until_ms"] = deadline
 		return {"ok": true, "error": ""}
 	# Handled reports held by a fatal-reserve window stay deferred until it ends.
-	_reserve_until_ms = _reserve_deadline(int(loaded["reserve_until_ms"]))
-	stats["resend_deferred_until_ms"] = _reserve_until_ms
+	var reserve_surface := _reserve_deadline(int(loaded["reserve_until_ms"]))
+	stats["resend_deferred_until_ms"] = reserve_surface
 	_resend_active = true
 	_resend_queue = queue
 	_resend_index = 0
@@ -1778,7 +1783,7 @@ func _dispatch_entry(entry: Dictionary, on_settled: Callable) -> void:
 			"X-ShardPilot-SDK": Transport.SDK_IDENTITY,
 		},
 		"body": entry["body"],
-		"timeout_seconds": float(config.get("http_timeout_seconds", 2.0)),
+		"timeout_seconds": float(config.get("http_timeout_seconds", 15.0)),
 	}
 	# Handle kept until settlement so an opt-out can recall this send while
 	# it is still transport-queued.
@@ -1810,9 +1815,11 @@ func _on_ingest_result(
 		# evidence it was rebuilt from.
 		_remove_pending(token, true)
 		_discharge_for(entry)
-		stats["resend_deferred_until_ms"] = _reserve_deadline(-1)
 		_resend_backoff_attempt = 0
 		_resend_backoff_until_ms = -1
+		_retry_after_until_ticks = -1
+		_retry_after_disk_ms = -1
+		stats["resend_deferred_until_ms"] = _reserve_deadline(-1)
 		_settle(on_settled, false)
 		return
 	stats["failed"] += 1
@@ -1827,7 +1834,9 @@ func _on_ingest_result(
 	var retryable: bool = (result["retryable"] and not unauthorized) or disabled_kind
 	var retry_after: int = result["retry_after_seconds"]
 	if disabled_kind:
-		retry_after = Transport.parse_retry_after(result.get("headers", {}))
+		retry_after = Transport.parse_retry_after(
+			result.get("headers", {}), float(_clock.server_unix_ms()) / 1000.0
+		)
 	# The reserve refuses handled reports only: open their window and go on with
 	# the pass, so fatal reports still go out.
 	var fatal_reserve: bool = (
@@ -1837,24 +1846,25 @@ func _on_ingest_result(
 	)
 	if fatal_reserve:
 		if retry_after > 0:
-			_storage.set_pending_crash_retry_after(_scope, retry_after, _clock.unix_ms(), true)
-			_reserve_until_ms = maxi(
-				_reserve_until_ms,
-				(
-					_clock.unix_ms()
-					+ mini(retry_after * 1000, Storage.PENDING_CRASH_RETRY_AFTER_CLAMP_MS)
-				)
-			)
+			var delay_ms := mini(retry_after * 1000, Storage.PENDING_CRASH_RETRY_AFTER_CLAMP_MS)
+			var now_ms := _clock.unix_ms()
+			_storage.set_pending_crash_retry_after(_scope, retry_after, now_ms, true)
+			_reserve_disk_ms = now_ms + delay_ms
+			_reserve_until_ms = maxi(_reserve_until_ms, _clock.ticks_ms() + delay_ms)
 			_defer_queued_handled()
 			stats["resend_deferred_until_ms"] = maxi(
-				int(stats["resend_deferred_until_ms"]), _reserve_until_ms
+				int(stats["resend_deferred_until_ms"]), _surface_ticks_deadline(_reserve_until_ms)
 			)
 		stats["last_retry_after"] = retry_after
 	elif retryable:
 		if retry_after > 0:
 			# Persist the server's window with the pending record so the
 			# backpressure survives a relaunch (clamped to one day).
-			_storage.set_pending_crash_retry_after(_scope, retry_after, _clock.unix_ms())
+			var delay_ms := mini(retry_after * 1000, Storage.PENDING_CRASH_RETRY_AFTER_CLAMP_MS)
+			var now_ms := _clock.unix_ms()
+			_storage.set_pending_crash_retry_after(_scope, retry_after, now_ms)
+			_retry_after_disk_ms = now_ms + delay_ms
+			_retry_after_until_ticks = maxi(_retry_after_until_ticks, _clock.ticks_ms() + delay_ms)
 			stats["last_retry_after"] = retry_after
 		else:
 			# No header: arm the plane's own jittered window so later
@@ -1888,23 +1898,47 @@ func _arm_resend_backoff() -> void:
 	_resend_backoff_attempt += 1
 	var seconds := Transport.backoff_delay_seconds(_resend_backoff_attempt, _rng)
 	if seconds >= 0.0:
-		var deadline := _clock.unix_ms() + int(seconds * 1000.0)
+		var deadline := _clock.ticks_ms() + int(seconds * 1000.0)
 		if _resend_backoff_until_ms < 0 or deadline > _resend_backoff_until_ms:
 			_resend_backoff_until_ms = deadline
-		stats["resend_deferred_until_ms"] = _resend_backoff_until_ms
+		stats["resend_deferred_until_ms"] = _surface_ticks_deadline(_resend_backoff_until_ms)
 
 
 func _resend_backoff_deferred() -> bool:
-	return _resend_backoff_until_ms >= 0 and _clock.unix_ms() < _resend_backoff_until_ms
+	return _resend_backoff_until_ms >= 0 and _clock.ticks_ms() < _resend_backoff_until_ms
 
 
-## The effective pass deferral: the stored server Retry-After window (from
-## the pending record, already expiry-filtered by the loader) folded with
-## the in-memory headerless backoff window.
+func _surface_ticks_deadline(ticks_deadline: int) -> int:
+	if ticks_deadline < 0:
+		return -1
+	var remaining := ticks_deadline - _clock.ticks_ms()
+	return _clock.unix_ms() + remaining if remaining > 0 else -1
+
+
+func _adopt_retry_after(stored_deadline: int) -> void:
+	if stored_deadline > 0 and stored_deadline != _retry_after_disk_ms:
+		var remaining := stored_deadline - _clock.unix_ms()
+		if remaining > 0 and remaining <= Storage.PENDING_CRASH_RETRY_AFTER_CLAMP_MS:
+			_retry_after_until_ticks = maxi(_retry_after_until_ticks, _clock.ticks_ms() + remaining)
+		_retry_after_disk_ms = stored_deadline
+
+
+func _adopt_reserve(stored_deadline: int) -> void:
+	if stored_deadline > 0 and stored_deadline != _reserve_disk_ms:
+		var remaining := stored_deadline - _clock.unix_ms()
+		if remaining > 0 and remaining <= Storage.PENDING_CRASH_RETRY_AFTER_CLAMP_MS:
+			_reserve_until_ms = maxi(_reserve_until_ms, _clock.ticks_ms() + remaining)
+		_reserve_disk_ms = stored_deadline
+
+
+## The effective pass deferral: the stored server Retry-After window (adopted
+## onto monotonic ticks_ms() at load) folded with the in-memory backoff window.
 func _effective_defer_deadline(stored_deadline: int) -> int:
+	_adopt_retry_after(stored_deadline)
+	var ticks_deadline := _retry_after_until_ticks
 	if _resend_backoff_deferred():
-		return maxi(stored_deadline, _resend_backoff_until_ms)
-	return stored_deadline
+		ticks_deadline = maxi(ticks_deadline, _resend_backoff_until_ms)
+	return _surface_ticks_deadline(ticks_deadline)
 
 
 ## Queued handled sends wait for the reserve window too: they leave the
@@ -1927,10 +1961,10 @@ func _defer_queued_handled() -> void:
 
 
 ## The handled-only deferral: the stored fatal-reserve deadline folded with
-## the one this session learned (it still holds when the record write fails).
+## the one this session learned, tracked on monotonic ticks_ms().
 func _reserve_deadline(stored_deadline: int) -> int:
-	var deadline := maxi(stored_deadline, _reserve_until_ms)
-	return deadline if deadline > _clock.unix_ms() else -1
+	_adopt_reserve(stored_deadline)
+	return _surface_ticks_deadline(_reserve_until_ms)
 
 
 ## Surface the server's per-crash response from an accepted (2xx) send: a

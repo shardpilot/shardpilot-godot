@@ -76,6 +76,8 @@ func _init(
 	_storage = storage
 	_clock = clock
 	_transport = transport
+	if _transport.has_method("set_clock"):
+		_transport.set_clock(_clock)
 	_media = Media.new(storage)
 	_scope = {"workspace_id": config.workspace_id, "app_id": config.app_id}
 	_url = Wire.request_url(config)
@@ -124,7 +126,7 @@ func _fresh() -> bool:
 	return (
 		_usable()
 		and _clock.unix_ms() - _fetched < 300000
-		and (_document.resume_at == null or _clock.iso_utc() < str(_document.resume_at))
+		and (_document.resume_at == null or _clock.server_iso_utc() < str(_document.resume_at))
 	)
 
 
@@ -191,7 +193,12 @@ func refresh(callback: Variant = null) -> Dictionary:
 
 
 func _request(
-	url: String, headers: Dictionary, limit: int, live: Callable, complete: Callable
+	url: String,
+	headers: Dictionary,
+	limit: int,
+	live: Callable,
+	complete: Callable,
+	observe_server_date: bool = true
 ) -> void:
 	var gate := func() -> Dictionary: return {} if live.call() else {"local_error": "superseded"}
 	var req := {
@@ -202,6 +209,7 @@ func _request(
 		"response_bytes": true,
 		"response_limit": limit,
 		"timeout_seconds": _config.http_timeout_seconds,
+		"observe_server_date": observe_server_date,
 		"before_send": gate
 	}
 	_transport.request(req, complete, gate)
@@ -254,7 +262,9 @@ func _accept(response: Dictionary, sent: String, callback: Variant) -> void:
 			if status == 429
 			else ("lineup_unavailable" if status == 503 else "transport_error")
 		)
-		var seconds := int(response.get("retry_after_seconds", -1))
+		var seconds := mini(
+			int(response.get("retry_after_seconds", -1)), Transport.RETRY_AFTER_CLAMP_SECONDS
+		)
 		if seconds > 0:
 			_cooldown = _clock.ticks_ms() + seconds * 1000
 			_paced_error = code
@@ -339,5 +349,6 @@ func _download(file: Dictionary, index: int, revision: int) -> void:
 					and _media.store(file, response.get("body_bytes", PackedByteArray()))
 				)
 			):
-				_download(file, index + 1, revision)
+				_download(file, index + 1, revision),
+		false
 	)

@@ -287,6 +287,9 @@ var _flush_lifecycle := FlushLifecycle.new()
 
 var _token := ""
 var _token_expires_at_ms := -1
+## A freshly minted token with a server expiry goes on the wire at least once
+## before expiry is judged, so a fast device clock cannot silence a launch.
+var _token_fresh := false
 var _token_request_in_flight := false
 var _token_request_deadline_ms := -1
 ## Fences both identity changes and individual provider attempts.
@@ -335,6 +338,8 @@ func _init(raw_config: Variant, deps: Dictionary = {}, defer_boot: bool = false)
 	_clock = deps["clock"] if deps.get("clock") != null else Clock.new()
 	_ids = deps["ids"] if deps.get("ids") != null else Ids.new(_clock)
 	_transport = deps["transport"] if deps.get("transport") != null else Transport.new()
+	if _transport.has_method("set_clock"):
+		_transport.set_clock(_clock)
 	if deps.get("rng") != null:
 		_rng = deps["rng"]
 	else:
@@ -571,7 +576,7 @@ func _normalize_values(source: Dictionary) -> String:
 			source, out, "spool_max_bytes", SPOOL_MAX_BYTES_DEFAULT, 1024, SPOOL_FILE_BUDGET_BYTES
 		)
 	if err == "":
-		err = _normalize_positive_number(source, out, "http_timeout_seconds", 2.0)
+		err = _normalize_positive_number(source, out, "http_timeout_seconds", 15.0)
 	# The idle flush cadence. Godot v1 pinned NO such knob, which made the
 	# shipped default "never publish automatically" — queued events waited for
 	# an explicit flush() and were DROPPED at QUEUE_LIMIT if none came. That is
@@ -731,6 +736,10 @@ func _boot() -> void:
 		# exactly like a lost record instead: consent unknown,
 		# fresh identity, ledger ignored, spool purged below.
 		stored_dict = {}
+	var prior_seq := 0
+	var raw_prior_seq: Variant = stored_dict.get("consent_decided_seq")
+	if (raw_prior_seq is int or raw_prior_seq is float) and int(raw_prior_seq) > 0:
+		prior_seq = int(raw_prior_seq)
 	if (
 		_valid_identity(config.get("anonymous_id"))
 		and _valid_identity(stored_dict.get("anonymous_id"))
@@ -806,6 +815,12 @@ func _boot() -> void:
 	# denied, and the spool gate must read the FINAL consent state.
 	_boot_outbox()
 	_boot_denial_receipt_guard()
+	# Seed the decision sequence above any retained receipt (and any pre-override
+	# record) AFTER the denial-receipt guard so future decisions for a replacement
+	# actor always mint strictly above retained historic receipts.
+	_consent_decided_seq = maxi(_consent_decided_seq, prior_seq)
+	for receipt: Dictionary in _outbox:
+		_consent_decided_seq = maxi(_consent_decided_seq, _receipt_decided_seq(receipt))
 	_boot_spool()
 	try_send_consent_outbox()
 	_boot_planes()
@@ -899,6 +914,7 @@ func _boot_spool() -> void:
 	var retry_filter := _analytics_retry._filter_analytics_age(self, spooled)
 	spooled = retry_filter["kept"]
 	var expired: Array = retry_filter["expired"]
+	var reanchored: bool = retry_filter.get("reanchored", false) == true
 	_analytics_retry._report_analytics_expiry(self, expired, true)
 	var stored_deadline: int = loaded["retry_after_until_ms"]
 	# ⚠ WHAT THE FILE SAYS, NOT WHAT WE DECIDED TO DO ABOUT IT. The deferral
@@ -950,11 +966,12 @@ func _boot_spool() -> void:
 	# left to pace — arming it would defer the next identity's fresh events
 	# for up to the 24h clamp on a stale instruction (the same rationale as
 	# the deferral clear when a denial empties the pipeline).
+	var max_defer_ms := Transport.RETRY_AFTER_CLAMP_SECONDS * 1000
 	if not spooled.is_empty() and stored_deadline > 0:
 		var remaining_ms := stored_deadline - _clock.unix_ms()
-		if remaining_ms > 0:
+		if remaining_ms > 0 and remaining_ms <= max_defer_ms:
 			_defer_publish_ms(remaining_ms)
-			_spool_retry_after_ms = _publish_retry_after_ms
+			_spool_retry_after_ms = stored_deadline
 	# A FUTURE-epoch record is left exactly as it is. Rewriting it restamps its
 	# envelopes down to this writer's epoch, and a later upgrade would then apply
 	# the newer rules to events that were written under them -- dropping or
@@ -986,7 +1003,7 @@ func _boot_spool() -> void:
 		)
 	if (
 		loaded_epoch <= _storage.SPOOL_WIRE_NAME_EPOCH
-		and (not spooled.is_empty() or mismatched > 0 or not expired.is_empty())
+		and (not spooled.is_empty() or mismatched > 0 or not expired.is_empty() or reanchored)
 	):
 		# One durable rewrite: persists the identity drop, reapplies the
 		# CURRENT caps (a configuration that lowered the budgets trims an
@@ -1180,13 +1197,14 @@ func _boot_denial_receipt_guard() -> void:
 	_persist_identity()
 
 
-## Strictly-newer decision order: the second-precision stamp rules, and the
-## monotonic decision seq breaks EQUAL stamps (so a
-## same-second deny-after-grant on the failed-persist route is no longer
-## invisible to the belt). A backward wall-clock jump still reads the
-## older-stamped newer decision conservative (denied) — the documented
-## residual keeps the floor's direction.
+## Strictly-newer decision order: the monotonic decision sequence rules when
+## both records carry one; the second-precision stamp is the fallback only for
+## legacy records written without a sequence.
 static func _decision_newer(stamp: String, seq: int, than_stamp: String, than_seq: int) -> bool:
+	if seq > 0 and than_seq > 0:
+		if seq != than_seq:
+			return seq > than_seq
+		return stamp > than_stamp
 	if stamp != than_stamp:
 		return stamp > than_stamp
 	return seq > than_seq
@@ -1474,6 +1492,7 @@ static func _subject_matches(entry: Dictionary, new_user_id: String) -> bool:
 func _invalidate_cached_token() -> void:
 	_token = ""
 	_token_expires_at_ms = -1
+	_token_fresh = false
 	_token_request_in_flight = false
 	_token_epoch += 1
 
@@ -2018,7 +2037,7 @@ func _maybe_rekey_verified_actor() -> void:
 func _defer_consent(seconds: int) -> void:
 	if seconds <= 0:
 		return
-	var deadline := _clock.unix_ms() + mini(seconds, Transport.RETRY_AFTER_CLAMP_SECONDS) * 1000
+	var deadline := _clock.ticks_ms() + mini(seconds, Transport.RETRY_AFTER_CLAMP_SECONDS) * 1000
 	if _consent_retry_after_ms < 0 or deadline > _consent_retry_after_ms:
 		_consent_retry_after_ms = deadline
 
@@ -2027,13 +2046,13 @@ func _defer_consent_backoff() -> void:
 	_consent_backoff_attempt += 1
 	var seconds := Transport.backoff_delay_seconds(_consent_backoff_attempt, _rng)
 	if seconds >= 0.0:
-		var deadline := _clock.unix_ms() + int(seconds * 1000.0)
+		var deadline := _clock.ticks_ms() + int(seconds * 1000.0)
 		if _consent_retry_after_ms < 0 or deadline > _consent_retry_after_ms:
 			_consent_retry_after_ms = deadline
 
 
 func _consent_send_deferred() -> bool:
-	return _consent_retry_after_ms >= 0 and _clock.unix_ms() < _consent_retry_after_ms
+	return _consent_retry_after_ms >= 0 and _clock.ticks_ms() < _consent_retry_after_ms
 
 
 ## Deliver serially, decision-order FIFO per actor, one in
@@ -2141,6 +2160,8 @@ func _receipt_wire_payload(receipt: Dictionary) -> Dictionary:
 
 func _on_consent_result(result: Dictionary, receipt: Dictionary, used_publishable: bool) -> void:
 	_consent_in_flight_key = ""
+	if not used_publishable and int(result.get("status", 0)) > 0 and not result["unauthorized"]:
+		_settle_fresh_token()
 	if result["ok"]:
 		stats["consent_recorded"] += 1
 		_consent_retry_after_ms = -1
@@ -2158,6 +2179,7 @@ func _on_consent_result(result: Dictionary, receipt: Dictionary, used_publishabl
 		# clear a cached Mode B token that was never on this request.
 		_token = ""
 		_token_expires_at_ms = -1
+		_token_fresh = false
 	if Transport.defer_anonymous_grant(self, result, receipt, used_publishable):
 		purchase_epoch += 1
 		return
@@ -2630,7 +2652,7 @@ func _defer_publish_ms(delay_ms: int) -> void:
 	if delay_ms <= 0:
 		return
 	var clamped := mini(delay_ms, Transport.RETRY_AFTER_CLAMP_SECONDS * 1000)
-	var deadline := _clock.unix_ms() + clamped
+	var deadline := _clock.ticks_ms() + clamped
 	if _publish_retry_after_ms < 0 or deadline > _publish_retry_after_ms:
 		_publish_retry_after_ms = deadline
 
@@ -2639,13 +2661,13 @@ func _defer_backoff() -> void:
 	_publish_backoff_attempt += 1
 	var seconds := Transport.backoff_delay_seconds(_publish_backoff_attempt, _rng)
 	if seconds >= 0.0:
-		var deadline := _clock.unix_ms() + int(seconds * 1000.0)
+		var deadline := _clock.ticks_ms() + int(seconds * 1000.0)
 		if _publish_retry_after_ms < 0 or deadline > _publish_retry_after_ms:
 			_publish_retry_after_ms = deadline
 
 
 func _publish_deferred() -> bool:
-	return _publish_retry_after_ms >= 0 and _clock.unix_ms() < _publish_retry_after_ms
+	return _publish_retry_after_ms >= 0 and _clock.ticks_ms() < _publish_retry_after_ms
 
 
 func _expire_token_request() -> void:
@@ -2690,7 +2712,17 @@ func _refresh_token() -> bool:
 
 
 func _token_expired() -> bool:
-	return _token_expires_at_ms >= 0 and _clock.unix_ms() >= _token_expires_at_ms
+	if _token_expires_at_ms < 0 or _token_fresh:
+		return false
+	return _clock.server_unix_ms() >= _token_expires_at_ms
+
+
+func _settle_fresh_token() -> void:
+	if not _token_fresh:
+		return
+	var lead_deadline := _token_expires_at_ms - TOKEN_REFRESH_LEAD_MS
+	if _clock.has_server_time() or _clock.unix_ms() < lead_deadline:
+		_token_fresh = false
 
 
 ## The mint-completion callable handed to the host's token_provider, carrying
@@ -2721,6 +2753,7 @@ func _on_token_minted(
 	if not valid:
 		_token = ""
 		_token_expires_at_ms = -1
+		_token_fresh = false
 		stats["last_error"] = "token_unavailable"
 		# A SETTLED-BADLY mint has to pace the work that was waiting on it, or
 		# the next pump asks the host's token_provider again — and the one
@@ -2744,6 +2777,7 @@ func _on_token_minted(
 	_observability.set_provider(new_token, _transport.pending_credentials())
 	_token = new_token
 	_token_expires_at_ms = int(expires_at_ms) if expires_at_ms != null else -1
+	_token_fresh = _token_expires_at_ms >= 0 and not _clock.has_server_time()
 
 
 ## Whether the EVENTS plane was waiting on the mint that just settled — the
@@ -2802,8 +2836,8 @@ func _publish_gate_error() -> String:
 		stats["last_error"] = "identity_required"
 		return "identity_required"
 	var needs_token := _token == ""
-	if _token != "" and _token_expires_at_ms >= 0:
-		needs_token = _clock.unix_ms() >= _token_expires_at_ms - TOKEN_REFRESH_LEAD_MS
+	if _token != "" and _token_expires_at_ms >= 0 and not _token_fresh:
+		needs_token = _clock.server_unix_ms() >= _token_expires_at_ms - TOKEN_REFRESH_LEAD_MS
 	if needs_token and not _refresh_token():
 		if stats["last_error"] == "":
 			stats["last_error"] = "token_unavailable"
@@ -2911,6 +2945,8 @@ func _on_batch_result(result: Dictionary, batch: Dictionary, state: Dictionary) 
 	if _analytics_retry.handle_local_result(self, result, batch, state):
 		return
 	var status: int = int(result.get("status", 0))
+	if _mode_b() and status > 0 and not result["unauthorized"]:
+		_settle_fresh_token()
 	if result.get("definitely_not_delivered", false) or (status >= 400 and status < 500):
 		_analytics_retry._rollback_analytics_attempt(self, batch)
 	if result["ok"]:
@@ -2973,12 +3009,15 @@ func _on_batch_result(result: Dictionary, batch: Dictionary, state: Dictionary) 
 	if result["unauthorized"]:
 		_token = ""
 		_token_expires_at_ms = -1
+		_token_fresh = false
 	elif retain and result["retry_after_seconds"] > 0:
-		_defer_publish(result["retry_after_seconds"])
-		# A server-requested delay survives a relaunch — remember
-		# the clamped deadline so the spool write below persists it and a
-		# startup resend waits out the remaining window.
-		_spool_retry_after_ms = _publish_retry_after_ms
+		var clamped_s := mini(result["retry_after_seconds"], Transport.RETRY_AFTER_CLAMP_SECONDS)
+		_defer_publish(clamped_s)
+		# A server-requested delay survives a relaunch — derive the persisted
+		# wall-clock deadline from the remaining monotonic wait so a backward
+		# wall-clock correction cannot pin a stale pre-jump deadline on disk.
+		var remaining_ms := maxi(0, _publish_retry_after_ms - _clock.ticks_ms())
+		_spool_retry_after_ms = _clock.unix_ms() + remaining_ms
 	elif retain:
 		_defer_backoff()
 	if retain:
