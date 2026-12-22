@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.10.2-alpha
+
+- Saved retry waits across relaunches (analytics spool `Retry-After`, pending
+  crash `Retry-After` and fatal-reserve windows, and deferred anonymous consent
+  grant retries) record when they were set and finish immediately if the device
+  clock moved earlier.
+- Each new consent decision is dated at least one second after the previous
+  decision on the device so a backward clock jump cannot make a newer answer
+  look older to the service.
+
 ## v0.10.1-alpha
 
 - Keep an analytics event deliverable for the full seven days from local intake

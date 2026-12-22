@@ -154,7 +154,8 @@ Explicit decisions are reported to `POST {ingest_url}/v1/consent` and never
 ride the event envelope. Apart from the forced-minor ordinary-denial no-op
 and invalid-actor denial described above, each applied decision creates one receipt —
 workspace/app/environment scope, the actor identifier and its kind, the
-category map, a client-stamped `decided_at`, a UUIDv7 `idempotency_key`, and
+category map, a client-stamped `decided_at` (dated strictly after any previous
+decision on the device, `max(now, previous + 1 s)`), a UUIDv7 `idempotency_key`, and
 (forced-minor only) the `reason` — retained in the durable consent-receipt
 outbox until the server acknowledges it.
 

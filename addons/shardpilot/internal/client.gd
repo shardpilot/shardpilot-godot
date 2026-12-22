@@ -175,6 +175,7 @@ var _consent_decided_at := ""
 ## wire), so the boot belt can order a denial receipt against a restored
 ## record when both landed in the SAME clock second.
 var _consent_decided_seq := 0
+var _consent_last_decided_s := -1
 ## Verified subjects already re-keyed for the CURRENT decision instance;
 ## persisted in the identity record so relaunches do not
 ## duplicate. Every new decision opens an epoch; a forced-denial no-op preserves it.
@@ -277,7 +278,9 @@ var _spool_purge_pending := false
 ## carries — a still-future stored deadline restores the publish deferral
 ## across relaunch.
 var _spool_retry_after_ms := -1
+var _spool_retry_after_set_at_ms := -1
 var _spool_disk_deadline_ms := -1
+var _spool_disk_deadline_set_at_ms := -1
 
 var _session_id := ""
 var _session_sequence := 0
@@ -740,6 +743,7 @@ func _boot() -> void:
 	var raw_prior_seq: Variant = stored_dict.get("consent_decided_seq")
 	if (raw_prior_seq is int or raw_prior_seq is float) and int(raw_prior_seq) > 0:
 		prior_seq = int(raw_prior_seq)
+	var prior_decided_at: Variant = stored_dict.get("consent_decided_at")
 	if (
 		_valid_identity(config.get("anonymous_id"))
 		and _valid_identity(stored_dict.get("anonymous_id"))
@@ -819,6 +823,9 @@ func _boot() -> void:
 	# record) AFTER the denial-receipt guard so future decisions for a replacement
 	# actor always mint strictly above retained historic receipts.
 	_consent_decided_seq = maxi(_consent_decided_seq, prior_seq)
+	_consent_last_decided_s = Clock.max_decided_seconds(
+		_consent_last_decided_s, prior_decided_at, _outbox
+	)
 	for receipt: Dictionary in _outbox:
 		_consent_decided_seq = maxi(_consent_decided_seq, _receipt_decided_seq(receipt))
 	_boot_spool()
@@ -917,6 +924,7 @@ func _boot_spool() -> void:
 	var reanchored: bool = retry_filter.get("reanchored", false) == true
 	_analytics_retry._report_analytics_expiry(self, expired, true)
 	var stored_deadline: int = loaded["retry_after_until_ms"]
+	var stored_set_at: int = loaded.get("retry_after_set_at_ms", -1)
 	# ⚠ WHAT THE FILE SAYS, NOT WHAT WE DECIDED TO DO ABOUT IT. The deferral
 	# below is deliberately NOT armed when the spool loaded empty, so this
 	# value must not be left at -1 in that case: it would agree with
@@ -926,6 +934,7 @@ func _boot_spool() -> void:
 	# clamp. The on-disk value is tracked as itself; the append path compares
 	# against it and rewrites the header when they differ.
 	_spool_disk_deadline_ms = stored_deadline
+	_spool_disk_deadline_set_at_ms = stored_set_at
 	var mismatched := 0
 	var mismatched_ids: Array = []
 	for entry: Dictionary in expired:
@@ -968,10 +977,16 @@ func _boot_spool() -> void:
 	# the deferral clear when a denial empties the pipeline).
 	var max_defer_ms := Transport.RETRY_AFTER_CLAMP_SECONDS * 1000
 	if not spooled.is_empty() and stored_deadline > 0:
-		var remaining_ms := stored_deadline - _clock.unix_ms()
-		if remaining_ms > 0 and remaining_ms <= max_defer_ms:
+		var now_ms := _clock.unix_ms()
+		var remaining_ms := stored_deadline - now_ms
+		if (
+			(stored_set_at <= 0 or now_ms >= stored_set_at)
+			and remaining_ms > 0
+			and remaining_ms <= max_defer_ms
+		):
 			_defer_publish_ms(remaining_ms)
 			_spool_retry_after_ms = stored_deadline
+			_spool_retry_after_set_at_ms = stored_set_at
 	# A FUTURE-epoch record is left exactly as it is. Rewriting it restamps its
 	# envelopes down to this writer's epoch, and a later upgrade would then apply
 	# the newer rules to events that were written under them -- dropping or
@@ -1577,7 +1592,8 @@ func set_consent(decision: Variant, notice: Variant = null) -> Dictionary:
 	_consent_restored_state = ""
 	_consent_restored_decided_at = ""
 	_consent_restored_decided_seq = 0
-	_consent_decided_at = _clock.iso_utc()
+	_consent_last_decided_s = _clock.next_decision_seconds(_consent_last_decided_s)
+	_consent_decided_at = _clock.iso_utc(_consent_last_decided_s * 1000)
 	_consent_decided_seq += 1
 	_open_rekey_epoch()
 	var purged := true
@@ -1688,8 +1704,7 @@ func _apply_denial_cleanup() -> bool:
 	_spool_batches = []
 	_spool_settled = {}
 	_spool_rewrite_pending = false
-	_spool_retry_after_ms = -1
-	_spool_disk_deadline_ms = -1
+	_clear_spool_deadlines()
 	if cleared > 0:
 		stats["dropped"] += cleared
 	var purged := true
@@ -2012,8 +2027,10 @@ func _maybe_rekey_verified_actor() -> void:
 		# later identify retries once a denial delivers. (Denial re-keys
 		# are never refused: over cap they evict the oldest denial, FIFO.)
 		return
+	var rekey_s := _clock.next_decision_seconds(_consent_last_decided_s)
+	var rekey_at := _clock.iso_utc(rekey_s * 1000)
 	var receipt := _build_receipt(
-		{"actor_identifier": user_id, "kind": KIND_USER_VERIFIED}, _clock.iso_utc()
+		{"actor_identifier": user_id, "kind": KIND_USER_VERIFIED}, rekey_at
 	)
 	_rekey_subjects.append(user_id)
 	stats["consent_rekeyed"] += 1
@@ -2028,6 +2045,9 @@ func _maybe_rekey_verified_actor() -> void:
 		_rekey_subjects.erase(user_id)
 		stats["consent_rekeyed"] -= 1
 		return
+	_consent_last_decided_s = rekey_s
+	if _consent_decided_at != "":
+		_consent_decided_at = rekey_at
 	_persist_rekey_ledger()
 
 
@@ -2955,6 +2975,7 @@ func _on_batch_result(result: Dictionary, batch: Dictionary, state: Dictionary) 
 		_publish_retry_after_ms = -1
 		_publish_backoff_attempt = 0
 		_spool_retry_after_ms = -1
+		_spool_retry_after_set_at_ms = -1
 		# A 202 is NOT full per-event success: parse the body so observed /
 		# rejected / suppressed_no_consent outcomes surface instead of being
 		# silently counted accepted. Duplicates are terminal; the batch is
@@ -3015,7 +3036,9 @@ func _on_batch_result(result: Dictionary, batch: Dictionary, state: Dictionary) 
 		# wall-clock deadline from the remaining monotonic wait so a backward
 		# wall-clock correction cannot pin a stale pre-jump deadline on disk.
 		var remaining_ms := maxi(0, _publish_retry_after_ms - _clock.ticks_ms())
-		_spool_retry_after_ms = _clock.unix_ms() + remaining_ms
+		var now_ms := _clock.unix_ms()
+		_spool_retry_after_ms = now_ms + remaining_ms
+		_spool_retry_after_set_at_ms = now_ms
 	elif retain:
 		_defer_backoff()
 	if retain:
@@ -3030,7 +3053,7 @@ func _on_batch_result(result: Dictionary, batch: Dictionary, state: Dictionary) 
 		if (
 			_spool_retry_after_ms > 0
 			and not _spool_record.is_empty()
-			and _spool_retry_after_ms != _spool_disk_deadline_ms
+			and _spool_deadline_differs_on_disk()
 		):
 			# Deadline-only: while a future-epoch document is held this must not
 			# restamp its envelopes, and it does not need to.
@@ -3515,10 +3538,25 @@ func _retry_spool_purge() -> bool:
 		_spool_wire_epoch_held = false
 		_spool_settled = {}
 		_spool_rewrite_pending = false
-		_spool_retry_after_ms = -1
-		_spool_disk_deadline_ms = -1
+		_clear_spool_deadlines()
 		return true
 	return false
+
+
+func _clear_spool_deadlines() -> void:
+	_spool_retry_after_ms = -1
+	_spool_retry_after_set_at_ms = -1
+	_spool_disk_deadline_ms = -1
+	_spool_disk_deadline_set_at_ms = -1
+
+
+func _rewrite_held_spool_deadline() -> bool:
+	var set_at := _spool_retry_after_set_at_ms
+	if not _storage.rewrite_spool_deadline(_scope, _spool_retry_after_ms, set_at):
+		return false
+	_spool_disk_deadline_ms = _spool_retry_after_ms
+	_spool_disk_deadline_set_at_ms = set_at
+	return true
 
 
 ## Retry the removal rewrite for settled entries: the mirror still holds
@@ -3528,8 +3566,7 @@ func _retry_spool_purge() -> bool:
 ## a relaunch.
 func _retry_spool_rewrite() -> bool:
 	if _spool_wire_epoch_held and _spool_deadline_write_pending:
-		if _storage.rewrite_spool_deadline(_scope, _spool_retry_after_ms):
-			_spool_disk_deadline_ms = _spool_retry_after_ms
+		if _rewrite_held_spool_deadline():
 			_spool_deadline_write_pending = false
 		else:
 			return false
@@ -3648,8 +3685,7 @@ func _write_spool_record(events: Array, deadline_only: bool = false) -> bool:
 		# next launch retries immediately against the server's explicit
 		# backpressure. The header is rewritten with the FOREIGN epoch preserved
 		# and the records untouched, so nothing is restamped.
-		if _storage.rewrite_spool_deadline(_scope, _spool_retry_after_ms):
-			_spool_disk_deadline_ms = _spool_retry_after_ms
+		if _rewrite_held_spool_deadline():
 			return true
 		# ⚠ A FAILED DEADLINE WRITE IS OWED LIKE ANY OTHER. Returning directly
 		# skipped `_write_spool_record`'s accounting, and the caller ignores the
@@ -3677,7 +3713,8 @@ func _write_spool_record(events: Array, deadline_only: bool = false) -> bool:
 		config["spool_max_events"],
 		config["spool_max_bytes"],
 		_spool_retry_after_ms,
-		_analytics_retry.delivery
+		_analytics_retry.delivery,
+		_spool_retry_after_set_at_ms
 	)
 	if saved == null:
 		stats["spool_persist_failed"] += 1
@@ -3705,6 +3742,7 @@ func _write_spool_record(events: Array, deadline_only: bool = false) -> bool:
 	_spool_settled = {}
 	_spool_rewrite_pending = false
 	_spool_disk_deadline_ms = _spool_retry_after_ms
+	_spool_disk_deadline_set_at_ms = _spool_retry_after_set_at_ms
 	_spool_state = {}
 	return true
 
@@ -3860,7 +3898,10 @@ func _spool_append_or_rewrite(fresh: Array) -> bool:
 ## newly appended entries under it, for up to the 24-hour clamp. The
 ## on-disk value is tracked as itself.
 func _spool_deadline_differs_on_disk() -> bool:
-	return _spool_disk_deadline_ms != _spool_retry_after_ms
+	return (
+		_spool_disk_deadline_ms != _spool_retry_after_ms
+		or _spool_disk_deadline_set_at_ms != _spool_retry_after_set_at_ms
+	)
 
 
 ## Ack-based removal: once the server acknowledged a batch (2xx) — or the

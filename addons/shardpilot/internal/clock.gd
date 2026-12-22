@@ -37,6 +37,69 @@ func iso_utc(ms: int = -1) -> String:
 	return Time.get_datetime_string_from_unix_time(seconds) + "Z"
 
 
+## Parse an ISO-8601 UTC stamp ("YYYY-MM-DDTHH:MM:SSZ", optional fractional
+## seconds) to whole Unix epoch seconds, or -1 when absent or malformed.
+static func parse_iso_utc_seconds(stamp: Variant) -> int:
+	if not (stamp is String):
+		return -1
+	var text := (stamp as String).strip_edges()
+	if (
+		text.length() < 20
+		or not text.ends_with("Z")
+		or (text.length() > 20 and text[19] != ".")
+		or text[4] != "-"
+		or text[7] != "-"
+		or text[10] != "T"
+		or text[13] != ":"
+		or text[16] != ":"
+	):
+		return -1
+	var parts := {
+		"year": text.substr(0, 4),
+		"month": text.substr(5, 2),
+		"day": text.substr(8, 2),
+		"hour": text.substr(11, 2),
+		"minute": text.substr(14, 2),
+		"second": text.substr(17, 2),
+	}
+	for key: String in parts:
+		if not (parts[key] as String).is_valid_int():
+			return -1
+		parts[key] = (parts[key] as String).to_int()
+	if (
+		parts["month"] < 1
+		or parts["month"] > 12
+		or parts["day"] < 1
+		or parts["day"] > 31
+		or parts["hour"] < 0
+		or parts["hour"] > 23
+		or parts["minute"] < 0
+		or parts["minute"] > 59
+		or parts["second"] < 0
+		or parts["second"] > 59
+	):
+		return -1
+	var secs := Time.get_unix_time_from_datetime_dict(parts)
+	return secs if secs >= 0 else -1
+
+
+## Next decision instant in whole Unix seconds: strictly after `previous_s`
+## (max(now, previous + 1 s)) so a backward clock jump or same-second answer
+## never dates a newer consent decision at or before the previous one.
+func next_decision_seconds(previous_s: int) -> int:
+	@warning_ignore("integer_division")
+	var now_s := unix_ms() / 1000
+	return maxi(now_s, previous_s + 1) if previous_s >= 0 else now_s
+
+
+## Highest ISO-8601 `decided_at` second across `base_s`, `stored_stamp`, and `receipts`.
+static func max_decided_seconds(base_s: int, stored_stamp: Variant, receipts: Array) -> int:
+	var best := maxi(base_s, parse_iso_utc_seconds(stored_stamp))
+	for receipt: Dictionary in receipts:
+		best = maxi(best, parse_iso_utc_seconds(receipt.get("decided_at")))
+	return best
+
+
 ## Parse an HTTP response's current server epoch seconds from Date plus any
 ## positive RFC 9111 Age seconds for cached replies. Returns -1 when absent
 ## or unparseable.

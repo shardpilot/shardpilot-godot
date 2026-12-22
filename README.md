@@ -1,6 +1,6 @@
 # ShardPilot Godot SDK
 
-Pure-GDScript SDK v0.10.1-alpha for consent-first analytics, remote config,
+Pure-GDScript SDK v0.10.2-alpha for consent-first analytics, remote config,
 Promotions, and crash reporting. Requires **Godot 4.5** or later. See [version.gd](addons/shardpilot/version.gd)
 for the SDK version and supported engine minors, and the [changelog](CHANGELOG.md)
 for release notes.

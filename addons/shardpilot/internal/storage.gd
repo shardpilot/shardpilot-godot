@@ -544,8 +544,14 @@ func load_spool(scope: Dictionary) -> Dictionary:
 				"delivery": shadow.get("delivery", {}),
 				"epoch": int(shadow.get("epoch", SPOOL_WIRE_NAME_EPOCH)),
 				"retry_after_until_ms": _sanitize_deadline(shadow.get("retry_after_until_ms")),
+				"retry_after_set_at_ms": _sanitize_deadline(shadow.get("retry_after_set_at_ms")),
 			}
-		return {"events": [], "retry_after_until_ms": -1, "epoch": SPOOL_WIRE_NAME_EPOCH}
+		return {
+			"events": [],
+			"retry_after_until_ms": -1,
+			"retry_after_set_at_ms": -1,
+			"epoch": SPOOL_WIRE_NAME_EPOCH,
+		}
 	# A torn tail owes a rewrite before anything extends it: appending onto
 	# torn bytes would fuse the new record to a half-written one and the NEXT
 	# launch would read the pair as damage, discarding the whole backlog for
@@ -575,6 +581,7 @@ func load_spool(scope: Dictionary) -> Dictionary:
 		"delivery": _spool_delivery_for(events, delivery),
 		"epoch": int(doc["wire_names"]),
 		"retry_after_until_ms": doc["retry_after_until_ms"],
+		"retry_after_set_at_ms": doc["retry_after_set_at_ms"],
 	}
 
 
@@ -677,7 +684,7 @@ func compact_spool_dropping(scope: Dictionary, drop_ids: Array) -> bool:
 ## correctly, because that rewrite restamps the envelopes. This one does not
 ## touch them: it reads the document, replaces the header line, and writes the
 ## same records back under the SAME epoch it found.
-func rewrite_spool_deadline(scope: Dictionary, deadline_ms: int) -> bool:
+func rewrite_spool_deadline(scope: Dictionary, deadline_ms: int, set_at_ms: int = -1) -> bool:
 	_assert_owner()
 	var path := record_path(scope, RECORD_SPOOL)
 	var text := FileAccess.get_file_as_string(path)
@@ -698,6 +705,10 @@ func rewrite_spool_deadline(scope: Dictionary, deadline_ms: int) -> bool:
 		return false
 	var doc: Dictionary = header
 	doc["retry_after_until_ms"] = deadline_ms if deadline_ms > 0 else -1
+	if deadline_ms > 0 and set_at_ms > 0:
+		doc["retry_after_set_at_ms"] = set_at_ms
+	else:
+		doc.erase("retry_after_set_at_ms")
 	var joined := JSON.stringify(doc) + text.substr(nl)
 	# ⚠ THROUGH THE GUARDED ATOMIC WRITER, not a bare open/write. A direct
 	# `FileAccess.WRITE` truncates first, so a process stopping mid-write loses
@@ -871,7 +882,9 @@ func _adopt_spool_shadow(
 	# still-durable appended event. The earlier regression test happened to
 	# seed one through boot's clear, which is exactly why this needed saying.
 	if not _spool_shadow.has(ns):
-		_spool_shadow[ns] = {"events": [], "retry_after_until_ms": null}
+		_spool_shadow[ns] = {
+			"events": [], "retry_after_until_ms": null, "retry_after_set_at_ms": null
+		}
 	var record := _spool_shadow[ns] as Dictionary
 	var events: Array = record.get("events", []) if record.get("events") is Array else []
 	var clocks: Dictionary = record.get("delivery", {})
@@ -942,7 +955,8 @@ func save_spool(
 	max_events: int = SPOOL_DEFAULT_MAX_EVENTS,
 	max_bytes: int = SPOOL_DEFAULT_MAX_BYTES,
 	retry_after_until_ms: int = -1,
-	delivery: Dictionary = {}
+	delivery: Dictionary = {},
+	retry_after_set_at_ms: int = -1
 ) -> Variant:
 	_assert_owner()
 	var state := {"live": [], "sizes": [], "total": 0}
@@ -952,7 +966,7 @@ func save_spool(
 	# the fleet-parity contract that a failing write converges to a smaller
 	# record or reports the backend unavailable.
 	while true:
-		if _write_spool(scope, kept, retry_after_until_ms, delivery):
+		if _write_spool(scope, kept, retry_after_until_ms, delivery, retry_after_set_at_ms):
 			return kept
 		if kept.is_empty():
 			return null
@@ -969,16 +983,26 @@ func clear_spool(scope: Dictionary) -> bool:
 
 
 func _write_spool(
-	scope: Dictionary, events: Array, retry_after_until_ms: int, delivery: Dictionary = {}
+	scope: Dictionary,
+	events: Array,
+	retry_after_until_ms: int,
+	delivery: Dictionary = {},
+	retry_after_set_at_ms: int = -1
 ) -> bool:
-	var text := _render_spool_document(events, retry_after_until_ms, delivery)
+	var text := _render_spool_document(
+		events, retry_after_until_ms, delivery, retry_after_set_at_ms
+	)
 	if not _write_text(record_path(scope, RECORD_SPOOL), text, true):
 		return false
 	var deadline: Variant = retry_after_until_ms if retry_after_until_ms > 0 else null
+	var set_at: Variant = (
+		retry_after_set_at_ms if retry_after_until_ms > 0 and retry_after_set_at_ms > 0 else null
+	)
 	_spool_shadow[scope_namespace(scope)] = (
 		{
 			"events": events,
 			"retry_after_until_ms": deadline,
+			"retry_after_set_at_ms": set_at,
 			"delivery": _spool_delivery_for(events, delivery),
 			"epoch": SPOOL_WIRE_NAME_EPOCH
 		}
@@ -995,7 +1019,10 @@ func _write_spool(
 
 ## The line-oriented document: header, then one record per line.
 static func _render_spool_document(
-	events: Array, retry_after_until_ms: int, delivery: Dictionary = {}
+	events: Array,
+	retry_after_until_ms: int,
+	delivery: Dictionary = {},
+	retry_after_set_at_ms: int = -1
 ) -> String:
 	var deadline: Variant = retry_after_until_ms if retry_after_until_ms > 0 else null
 	var lines := PackedStringArray()
@@ -1004,6 +1031,8 @@ static func _render_spool_document(
 		"retry_after_until_ms": deadline,
 		"wire_names": SPOOL_WIRE_NAME_EPOCH,
 	}
+	if deadline != null and retry_after_set_at_ms > 0:
+		header["retry_after_set_at_ms"] = retry_after_set_at_ms
 	lines.append(JSON.stringify(header))
 	for entry: Variant in events:
 		lines.append(JSON.stringify(_spool_record_with_delivery(entry, delivery)))
@@ -1012,16 +1041,17 @@ static func _render_spool_document(
 	return "\n".join(lines) + "\n"
 
 
-## Parse the line format. Returns {ok, records, retry_after_until_ms, torn_tail,
-## wire_names}; `records` keeps EVERY line in order and interprets none of
-## them — an entry and a drop are both just what the writer put there. Any
-## other content, including a header naming another format version, is not
-## ok.
+## Parse the line format. Returns {ok, records, retry_after_until_ms,
+## retry_after_set_at_ms, torn_tail, wire_names}; `records` keeps EVERY line in
+## order and interprets none of them — an entry and a drop are both just what
+## the writer put there. Any other content, including a header naming another
+## format version, is not ok.
 static func _parse_spool_document(text: Variant) -> Dictionary:
 	var out := {
 		"ok": false,
 		"records": [],
 		"retry_after_until_ms": -1,
+		"retry_after_set_at_ms": -1,
 		"torn_tail": false,
 		"wire_names": 0,
 	}
@@ -1054,6 +1084,9 @@ static func _parse_spool_document(text: Variant) -> Dictionary:
 	out["wire_names"] = int(stamped) if stamped is float or stamped is int else 0
 	out["retry_after_until_ms"] = _sanitize_deadline(
 		(header as Dictionary).get("retry_after_until_ms")
+	)
+	out["retry_after_set_at_ms"] = _sanitize_deadline(
+		(header as Dictionary).get("retry_after_set_at_ms")
 	)
 	for i in range(1, lines.size()):
 		var line := lines[i].strip_edges()
@@ -1243,7 +1276,7 @@ static func spool_state_for(events: Array) -> Dictionary:
 
 
 static func _sanitize_deadline(value: Variant) -> int:
-	if (value is int or value is float) and float(value) > 0.0:
+	if (value is int or value is float) and is_finite(float(value)) and float(value) > 0.0:
 		return int(value)
 	return -1
 
@@ -1431,6 +1464,8 @@ static func sanitize_outbox_entries(entries: Variant) -> Array:
 			copied["grant_retry_at_ms"] = int(receipt["grant_retry_at_ms"])
 			copied["grant_retry_attempt"] = int(receipt["grant_retry_attempt"])
 			copied["grant_emitted_kind"] = receipt["grant_emitted_kind"] == true
+			if receipt.get("grant_retry_set_at_ms") != null:
+				copied["grant_retry_set_at_ms"] = int(receipt["grant_retry_set_at_ms"])
 		copied.merge(ConsentNotice.fields(receipt))
 		out.append(copied)
 	return out
@@ -1441,7 +1476,7 @@ static func _valid_grant_retry(receipt: Dictionary) -> bool:
 	var has_attempt := receipt.has("grant_retry_attempt")
 	var has_emitted := receipt.has("grant_emitted_kind")
 	if not has_at and not has_attempt and not has_emitted:
-		return receipt.get("superseded") != true
+		return receipt.get("superseded") != true and not receipt.has("grant_retry_set_at_ms")
 	if not (has_at and has_attempt and has_emitted):
 		return false
 	var at: Variant = receipt["grant_retry_at_ms"]
@@ -1453,6 +1488,15 @@ static func _valid_grant_retry(receipt: Dictionary) -> bool:
 		return false
 	if float(at) <= 0.0 or float(at) != floor(float(at)):
 		return false
+	if receipt.has("grant_retry_set_at_ms"):
+		var set_at: Variant = receipt["grant_retry_set_at_ms"]
+		if (
+			not (set_at is int or set_at is float)
+			or not is_finite(float(set_at))
+			or float(set_at) <= 0.0
+			or float(set_at) != floor(float(set_at))
+		):
+			return false
 	if not (attempt is int or attempt is float) or not is_finite(float(attempt)):
 		return false
 	var attempt_f := float(attempt)
@@ -1481,10 +1525,12 @@ static func grant_retry_skipped(
 	if not receipt.has("grant_retry_at_ms"):
 		return false
 	var retry_at := int(receipt["grant_retry_at_ms"])
+	var set_at := int(receipt.get("grant_retry_set_at_ms", -1))
+	var moved_back := set_at > 0 and now_ms < set_at
 	return (
 		not eligible
 		or held.has(receipt["idempotency_key"])
-		or (retry_at > now_ms and retry_at <= now_ms + GRANT_RETRY_MAX_WAIT_MS)
+		or (not moved_back and retry_at > now_ms and retry_at <= now_ms + GRANT_RETRY_MAX_WAIT_MS)
 	)
 
 
@@ -1528,6 +1574,7 @@ static func defer_current_grant_entry(
 	var updated := entries.duplicate()
 	var copy := current.duplicate()
 	copy["grant_retry_at_ms"] = now_ms + int(floor(seconds * 1000.0))
+	copy["grant_retry_set_at_ms"] = now_ms
 	copy["grant_retry_attempt"] = mini(6, attempt + 1)
 	copy["grant_emitted_kind"] = receipt_emits_kind(current, emit_kind)
 	updated[idx] = copy
@@ -1585,7 +1632,12 @@ func load_pending_entries(scope: Dictionary, now_ms: int) -> Dictionary:
 	var state := _read_pending_state(scope, now_ms)
 	if state["changed"]:
 		_write_pending(
-			scope, state["items"], state["retry_after_until_ms"], state["reserve_until_ms"]
+			scope,
+			state["items"],
+			state["retry_after_until_ms"],
+			state["reserve_until_ms"],
+			state["retry_after_set_at_ms"],
+			state["reserve_set_at_ms"]
 		)
 	var out: Array = []
 	for entry: Dictionary in state["items"]:
@@ -1647,7 +1699,14 @@ func save_pending_crash(scope: Dictionary, entry: Dictionary, now_ms: int) -> Va
 		# one dropped; the durable record is left untouched.
 		return null
 	while true:
-		if _write_pending(scope, items, state["retry_after_until_ms"], state["reserve_until_ms"]):
+		if _write_pending(
+			scope,
+			items,
+			state["retry_after_until_ms"],
+			state["reserve_until_ms"],
+			state["retry_after_set_at_ms"],
+			state["reserve_set_at_ms"]
+		):
 			return protected
 		if not _evict_one_pending(items, protected, protected_fatal):
 			return null
@@ -1668,9 +1727,18 @@ func remove_pending_crash(
 		if entry["token"] != token:
 			kept.append(entry)
 	var deadline: int = state["retry_after_until_ms"]
+	var deadline_set_at: int = state["retry_after_set_at_ms"]
 	if clear_retry_after:
 		deadline = -1
-	return _write_pending(scope, kept, deadline, state["reserve_until_ms"])
+		deadline_set_at = -1
+	return _write_pending(
+		scope,
+		kept,
+		deadline,
+		state["reserve_until_ms"],
+		deadline_set_at,
+		state["reserve_set_at_ms"]
+	)
 
 
 ## Persist (positive seconds) or clear (non-positive) the resend-backpressure
@@ -1683,12 +1751,28 @@ func set_pending_crash_retry_after(
 	_assert_owner()
 	var state := _read_pending_state(scope, now_ms)
 	var deadline := -1
+	var set_at := -1
 	if seconds > 0:
 		var delay_ms := mini(seconds * 1000, PENDING_CRASH_RETRY_AFTER_CLAMP_MS)
 		deadline = now_ms + delay_ms
+		set_at = now_ms
 	if fatal_reserve:
-		return _write_pending(scope, state["items"], state["retry_after_until_ms"], deadline)
-	return _write_pending(scope, state["items"], deadline, state["reserve_until_ms"])
+		return _write_pending(
+			scope,
+			state["items"],
+			state["retry_after_until_ms"],
+			deadline,
+			state["retry_after_set_at_ms"],
+			set_at
+		)
+	return _write_pending(
+		scope,
+		state["items"],
+		deadline,
+		state["reserve_until_ms"],
+		set_at,
+		state["reserve_set_at_ms"]
+	)
 
 
 func _read_pending_state(scope: Dictionary, now_ms: int) -> Dictionary:
@@ -1709,27 +1793,50 @@ func _read_pending_state(scope: Dictionary, now_ms: int) -> Dictionary:
 	var raw_deadline: Variant = (
 		(record as Dictionary).get("retry_after_until_ms") if record is Dictionary else null
 	)
+	var deadline_set_at := _sanitize_deadline(
+		(record as Dictionary).get("retry_after_set_at_ms") if record is Dictionary else null
+	)
 	var deadline := -1
 	if raw_deadline is int or raw_deadline is float:
 		var value := int(raw_deadline)
-		if value > now_ms and value <= now_ms + PENDING_CRASH_RETRY_AFTER_CLAMP_MS:
+		var moved_back := deadline_set_at > 0 and now_ms < deadline_set_at
+		if (
+			not moved_back
+			and value > now_ms
+			and value <= now_ms + PENDING_CRASH_RETRY_AFTER_CLAMP_MS
+		):
 			deadline = value
 		else:
-			# A spent or absurd stored deadline self-cleans with the rewrite.
+			# A spent, backward-clock, or absurd stored deadline self-cleans.
+			deadline_set_at = -1
 			changed = true
-	# A spent fatal-reserve deadline reads as none; the next write drops it.
+	elif deadline_set_at > 0:
+		deadline_set_at = -1
+		changed = true
+	# A spent or backward-clock fatal-reserve deadline reads as none; the next write drops it.
 	var raw_reserve: Variant = (
 		(record as Dictionary).get("reserve_until_ms", -1) if record is Dictionary else -1
 	)
+	var reserve_set_at := _sanitize_deadline(
+		(record as Dictionary).get("reserve_set_at_ms") if record is Dictionary else null
+	)
 	var reserve := int(raw_reserve) if raw_reserve is int or raw_reserve is float else -1
-	if reserve <= now_ms or reserve > now_ms + PENDING_CRASH_RETRY_AFTER_CLAMP_MS:
-		if reserve > 0:
+	var reserve_moved_back := reserve_set_at > 0 and now_ms < reserve_set_at
+	if (
+		reserve_moved_back
+		or reserve <= now_ms
+		or reserve > now_ms + PENDING_CRASH_RETRY_AFTER_CLAMP_MS
+	):
+		if reserve > 0 or reserve_set_at > 0:
 			changed = true
 		reserve = -1
+		reserve_set_at = -1
 	return {
 		"items": items,
 		"retry_after_until_ms": deadline,
+		"retry_after_set_at_ms": deadline_set_at,
 		"reserve_until_ms": reserve,
+		"reserve_set_at_ms": reserve_set_at,
 		"changed": changed,
 	}
 
@@ -1761,12 +1868,21 @@ func _sanitize_pending_entry(entry: Variant, now_ms: int) -> Variant:
 
 
 func _write_pending(
-	scope: Dictionary, items: Array, retry_after_until_ms: int, reserve_until_ms: int
+	scope: Dictionary,
+	items: Array,
+	retry_after_until_ms: int,
+	reserve_until_ms: int,
+	retry_after_set_at_ms: int = -1,
+	reserve_set_at_ms: int = -1
 ) -> bool:
 	var deadline: Variant = retry_after_until_ms if retry_after_until_ms > 0 else null
 	var record := {"items": items, "retry_after_until_ms": deadline}
+	if retry_after_until_ms > 0 and retry_after_set_at_ms > 0:
+		record["retry_after_set_at_ms"] = retry_after_set_at_ms
 	if reserve_until_ms > 0:
 		record["reserve_until_ms"] = reserve_until_ms
+		if reserve_set_at_ms > 0:
+			record["reserve_set_at_ms"] = reserve_set_at_ms
 	if not write_record(scope, RECORD_PENDING_CRASHES, record, true):
 		return false
 	_pending_crash_shadow[scope_namespace(scope)] = record.duplicate(true)
