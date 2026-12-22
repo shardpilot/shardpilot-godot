@@ -711,83 +711,6 @@ func rewrite_spool_deadline(scope: Dictionary, deadline_ms: int) -> bool:
 	return true
 
 
-## Fence attempt metadata without invoking save_spool's eviction fallback.
-## Every requested member must still exist; a failed write leaves it unsent.
-## The document's header/epoch and envelopes retain their meaning. Untouched
-## records are copied verbatim, including fields from a newer writer.
-func persist_spool_delivery(
-	scope: Dictionary, updates: Dictionary, max_events: int, max_bytes: int
-) -> bool:
-	_assert_owner()
-	if updates.is_empty():
-		return true
-	var spool_path := record_path(scope, RECORD_SPOOL)
-	var text: Variant = _read_text(spool_path)
-	var doc := _parse_spool_document(text)
-	if not doc["ok"] or doc["torn_tail"]:
-		return false
-	var clocks := {}
-	var positions := {}
-	var live := _spool_live(doc["records"], clocks, positions)
-	var present := {}
-	for entry: Dictionary in _sanitize_spool_events(live):
-		present[entry["event_id"]] = true
-	var valid := true
-	for id: Variant in updates:
-		if not present.has(id) or not positions.has(id) or not (updates[id] is Dictionary):
-			valid = false
-			break
-		var clock: Dictionary = updates[id]
-		if (
-			not (clock.get("intake_ms") is int)
-			or not (clock.get("ambiguous_ms") is int)
-			or int(clock["intake_ms"]) <= 0
-			or int(clock["ambiguous_ms"]) < 0
-		):
-			valid = false
-			break
-	if not valid:
-		return false
-	var lines := (text as String).split("\n", true)
-	for id: Variant in updates:
-		var i: int = positions[id]
-		if i < 1 or i >= lines.size():
-			valid = false
-			break
-		var record: Variant = _quiet_json(lines[i])
-		if not (record is Dictionary) or not (record.get("raw") is Dictionary):
-			valid = false
-			break
-		record["delivery"] = updates[id]
-		# Only the live generation changes. Older same-ID records stay intact.
-		# _quiet_json preserves integer tokens at every nesting depth.
-		lines[i] = JSON.stringify(record)
-	if not valid:
-		return false
-	var joined := "\n".join(lines)
-	if (
-		joined.to_utf8_buffer().size() > _spool_read_limit(max_events, max_bytes)
-		or not _write_text(spool_path, joined, true)
-	):
-		return false
-	for id: Variant in updates:
-		clocks[id] = updates[id]
-	var ns := scope_namespace(scope)
-	_spool_shadow[ns] = (
-		{
-			"events": live,
-			"delivery": clocks,
-			"epoch": int(doc["wire_names"]),
-			"retry_after_until_ms": doc["retry_after_until_ms"]
-		}
-		. duplicate(true)
-	)
-	_spool_file_bytes[ns] = joined.to_utf8_buffer().size()
-	_spool_appendable[ns] = int(doc["wire_names"]) == SPOOL_WIRE_NAME_EPOCH
-	_spool_drop_appendable[ns] = true
-	return true
-
-
 ## Extend the spool file in place with `fresh` entries and `drop_ids`
 ## recorded evictions, without rewriting what is already there.
 ##
@@ -1212,11 +1135,8 @@ static func _restore_spool_integer_tokens(value: Variant, integers: Dictionary) 
 ## The backlog the writing run held: the log's records applied in order.
 ## Consults no caps and decides nothing — a drop removes the generation that
 ## is live at that point, and a later re-append is a new one.
-static func _spool_live(
-	records: Array, delivery: Dictionary = {}, positions: Dictionary = {}
-) -> Array:
+static func _spool_live(records: Array, delivery: Dictionary = {}) -> Array:
 	delivery.clear()
-	positions.clear()
 	var ordered: Array = []
 	# ⚠ LIVENESS IS TRACKED SEPARATELY, not signalled by a blank id: an
 	# entry that never carried an id is data the LOAD must still see.
@@ -1226,7 +1146,6 @@ static func _spool_live(
 		var drop: String = record["drop"]
 		if drop != "":
 			delivery.erase(drop)
-			positions.erase(drop)
 			if at.has(drop) and int(at[drop]) >= 0:
 				alive[int(at[drop])] = false
 				at[drop] = -1
@@ -1237,7 +1156,6 @@ static func _spool_live(
 			event_id = (entry as Dictionary)["event_id"]
 		if event_id != "":
 			delivery[event_id] = record.get("delivery", {})
-			positions[event_id] = record.get("line", -1)
 			if at.has(event_id) and int(at[event_id]) >= 0:
 				alive[int(at[event_id])] = false
 			at[event_id] = ordered.size()

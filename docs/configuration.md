@@ -232,26 +232,24 @@ events. See [Promotions data](privacy.md#promotions).
 
 ## Analytics retry age
 
-Delivery is best effort. Events keep their original ID and envelope while
-eligible: at most seven days from SDK intake, and at most 15 minutes from the
-first attempt whose delivery is uncertain. The latter matches ingest's default
-15-minute deduplication retention. An event persisted offline for two hours
-before any attempt remains eligible. A 14-minute ambiguous retry can retain its
-ID; at 15 minutes it expires, even if a server retry delay lasts longer.
+Delivery is best effort. Events keep their original `event_id` and wire envelope
+bytes while eligible: seven days from local SDK intake. A try without an answer
+sets no shorter limit; the event is repeated under the same `event_id` until it
+is seven days old, and counts once by it.
 
-The SDK keeps these clocks outside the wire envelope and persists a new attempt
-clock before sending an already stored event. If that write fails, the request
-waits and the stored events remain intact. A failure proven to occur before the
-owned transport submits the HTTP request does not consume the retry window;
-unknown transport failures are ambiguous. Later failures do not renew an older
-ambiguous clock. Consent receipts, crash reports and remote config keep their
-own existing retry policies.
+The SDK stores the local intake time outside the wire envelope and never waits
+for a local disk write before sending a batch. A device without free storage can
+still send events and retry them in memory. Consent receipts, crash reports and
+remote config keep their own existing retry policies.
 
-Missing, malformed or future-dated local clocks expire conservatively, including
-records written before this metadata existed. Host `event_ts` values never
-refresh local intake age. Each expired event increments `spool_expired` and
-`dropped` once per client instance and produces an event diagnostic with its
-original ID. Eligible batch members continue independently.
+Missing or invalid local intake times expire conservatively, including records
+written before this metadata existed. An intake time ahead of the device clock
+(after the clock is set back) starts again instead of expiring saved events, and
+older records carrying extra delivery fields stay eligible while their intake
+time is valid. Host `event_ts` values never refresh local intake age. Each
+expired event increments `spool_expired` and `dropped` once per client instance
+and produces an event diagnostic with its original ID. Eligible batch members
+continue independently.
 
 ## Identifiers
 

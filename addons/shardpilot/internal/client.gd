@@ -2947,8 +2947,6 @@ func _on_batch_result(result: Dictionary, batch: Dictionary, state: Dictionary) 
 	var status: int = int(result.get("status", 0))
 	if _mode_b() and status > 0 and not result["unauthorized"]:
 		_settle_fresh_token()
-	if result.get("definitely_not_delivered", false) or (status >= 400 and status < 500):
-		_analytics_retry._rollback_analytics_attempt(self, batch)
 	if result["ok"]:
 		stats["published"] += batch_count
 		# A successful publish clears backpressure — the server accepted a

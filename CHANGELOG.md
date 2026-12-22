@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.10.1-alpha
+
+- Keep an analytics event deliverable for the full seven days from local intake
+  even after a try without an answer, repeating it under its `event_id` so each
+  event counts once instead of expiring after 15 minutes.
+- Sending analytics batches no longer waits for a local disk write, so a device
+  without free storage continues to deliver events.
+
 ## v0.10.0-alpha
 
 - Raise the default `http_timeout_seconds` from `2.0` to `15.0` across all HTTP planes.
