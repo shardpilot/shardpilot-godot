@@ -364,16 +364,14 @@ func _process(_delta: float) -> void:
 		_run_poll_job(_client, _client.pump)
 
 
-## Lifecycle rows — every persist is disk-only, no network.
+## Pause saves before delivery. Tree teardown only saves.
 func _notification(what: int) -> void:
 	match what:
 		NOTIFICATION_WM_CLOSE_REQUEST, NOTIFICATION_WM_GO_BACK_REQUEST:
 			_handle_quit_request()
 		NOTIFICATION_APPLICATION_PAUSED:
-			# Mobile: PAUSED is the last reliable flush point (a suspended app
-			# can be killed with no further signal); disk-only work, well
-			# inside the iOS ~5 s budget. The drain reason marks the session
-			# cleanly-suspended (kill-while-suspended is not abnormal).
+			# Persist before a best-effort upload. A suspended app may
+			# receive no more frames. Mark the crash sentinel separately.
 			_lifecycle_persist(_drain_deadline_paused_ms, "paused")
 		NOTIFICATION_APPLICATION_RESUMED:
 			# Re-arm the session sentinel (iff the crash plane is enabled).
@@ -1191,6 +1189,8 @@ func _lifecycle_persist(deadline_ms: int, reason: String) -> void:
 		_drain_missed = not _runtime.drain(
 			func() -> void: client.drain_persist(reason, sample), deadline_ms
 		)
+		if reason in ["paused", "background"] and not _drain_missed:
+			_runtime.continue_delivery(client.advance_pause_delivery, deadline_ms)
 	else:
 		_run_poll_job(_client, _client.drain_persist.bind(reason))
 

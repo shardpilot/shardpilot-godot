@@ -1,5 +1,8 @@
 # Privacy and durable data
 
+For iOS, [apply the SDK declarations to your export preset](../addons/shardpilot/ios/Integration.md)
+and verify the combined manifest in your archive.
+
 The ShardPilot Godot SDK is **consent-first**: an undecided install transmits
 nothing on the analytics plane, denial durably purges local analytics data,
 and every durable record is small, bounded, and inventoried below.

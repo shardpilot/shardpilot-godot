@@ -305,17 +305,17 @@ data collection on a typo).
   removal write fails, the removal stays owed — retried at every
   crash-plane dispatch point and excluded from resend passes until it
   lands.
-- **Marker-first tombstone.** The durable steps run in a fixed order: (1) a
-  tiny fixed-content opt-out tombstone marker is written **before** (2) the
-  settings record update and (3) the sentinel clear; the marker is removed
-  only after the settings record durably holds the opt-out. At launch, the
-  plane is disabled when the marker is present OR the settings record is
-  unreadable OR a re-persist is owed; a marker found at launch re-runs the
-  consolidation. A failed durable write surfaces
-  `{ok: false, error: "crash_persist_failed"}` with the in-memory disable
-  applied and an owed re-persist retried at every crash-plane dispatch
-  point. A refused marker permits deletion only after a durable false-setting
-  fallback; if both guards fail, purge remains owed and no deletion begins.
+- **Marker-first tombstone.** An opt-out uses an existing tombstone or
+  attempts to write one before saving the disabled setting. Evidence removal
+  requires a durable tombstone or a successful write of the disabled setting.
+  If both fail, collection stays off and deletion waits for recovery.
+  A tombstone found at launch disables collection. The opt-out
+  is consolidated without enabling collection. Release the marker only after the setting
+  is durable and the pending launch evidence has been removed.
+  A refused marker write still returns
+  `{ok: false, error: "crash_persist_failed"}` even when the fallback
+  setting succeeds. Once that setting and cleanup are complete, subsequent
+  dispatches leave them alone. A failed marker release retries separately.
   Re-enable cannot bypass an unfinished purge. The storage-failure
   limit and interrupted-discard behavior are stated in the transition model
   above; an unpersisted decision cannot be recovered from memory after exit.

@@ -440,17 +440,7 @@ func set_enabled(value: Variant) -> Dictionary:
 ## An enable must finish the OLD purge before writing true/removing its guard.
 func _persist_settings_chain(target: bool) -> bool:
 	if not target:
-		var marked := _storage.write_crash_optout_marker(_scope, TOMBSTONE_CONTENT)
-		var saved := (
-			marked
-			and _storage.write_record(
-				_scope, Storage.RECORD_CRASH_SETTINGS, {"crash_enabled": false}, true
-			)
-		)
-		var purged := _purge_disabled_evidence()
-		if not (marked and saved and purged):
-			return false
-		return _finish_settings_chain()
+		return _purge_disabled_evidence(true)
 	if _evidence_purge_owed or not enabled:
 		if not _purge_disabled_evidence():
 			return false
@@ -483,16 +473,21 @@ func _release_guard() -> bool:
 ## Every caller must establish the guard HERE, before any interruptible deletion.
 ## A refused tombstone can fall back to durable false (conservative opt-out).
 ## If both writes fail, retain the purge and stop collection without deleting.
-func _purge_disabled_evidence() -> bool:
+func _purge_disabled_evidence(commit_optout := false) -> bool:
 	_pending_evidence = []
-	var guarded := (
+	var marked := (
 		_storage.crash_optout_marker_present(_scope)
 		or _storage.write_crash_optout_marker(_scope, TOMBSTONE_CONTENT)
-		or _storage.write_record(
+	)
+	# A durable false setting protects the purge and commits an explicit opt-out.
+	# A disabled launch with a marker needs no change to the stored preference.
+	var saved := (
+		(commit_optout or not marked)
+		and _storage.write_record(
 			_scope, Storage.RECORD_CRASH_SETTINGS, {"crash_enabled": false}, true
 		)
 	)
-	if not guarded:
+	if not marked and not saved:
 		if enabled:
 			enabled = false
 			enabled_reason = "opt_out"
@@ -508,6 +503,13 @@ func _purge_disabled_evidence() -> bool:
 	_evidence_purge_owed = false
 	_sentinel_clear_owed = false
 	_guard_release_owed = true
+	if commit_optout:
+		if not saved:
+			return false
+		# Finish even after a marker refusal. Report that refusal to the caller
+		# without retrying the completed decision and deletions on every pump.
+		var released := _finish_settings_chain()
+		return marked and released
 	if not _persist_owed:
 		_release_guard()
 	return true

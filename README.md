@@ -1,6 +1,6 @@
 # ShardPilot Godot SDK
 
-Pure-GDScript SDK v0.8.0-alpha for consent-first analytics, remote config,
+Pure-GDScript SDK v0.9.0-alpha for consent-first analytics, remote config,
 Promotions, and crash reporting. Requires **Godot 4.5** or later. See [version.gd](addons/shardpilot/version.gd)
 for the SDK version and supported engine minors, and the [changelog](CHANGELOG.md)
 for release notes.
@@ -80,6 +80,16 @@ More Games shelf to a visible Control. Custom placements can request issued
 card handles with `promotion_lineup`. Shown, clicked, and closed events require
 analytics consent. Durable frequency caps have a separate consent switch.
 See [Promotions](docs/configuration.md#promotions).
+
+## Session delivery
+
+The first admitted event in each client session is due on the next
+pump. Later events follow the normal batch interval. On pause the SDK
+records `app.backgrounded` if the game has not already reported it.
+The SDK event includes integer `props.active_seconds` for the session
+excluding time spent paused. The SDK saves eligible events, then attempts
+delivery subject to consent, retry deadlines and OS suspension. Replay
+uses the same event IDs. A pause does not end or start a session.
 
 ## Batch verdicts
 

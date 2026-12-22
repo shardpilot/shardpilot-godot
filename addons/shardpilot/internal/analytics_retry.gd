@@ -242,7 +242,10 @@ func count_denied_batch(c: Variant) -> int:
 	if c._in_flight_batch == null:
 		return 0
 	if not c._publish_in_flight:
-		var count: int = (c._in_flight_batch["events"] as Array).size()
+		var count := 0
+		for event: Dictionary in c._in_flight_batch["events"]:
+			if not c._spool_index.has(event.event_id):
+				count += 1
 		c._in_flight_batch = null
 		return count
 	# A connecting batch remains owned by its callback. Remember which

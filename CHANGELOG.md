@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.9.0-alpha
+
+- Send the first admitted event in a client session on the next pump.
+  After a pause snapshot, attempt the pending queue immediately with
+  existing consent and retry rules. Record active seconds on the
+  background event unless the game already reported the transition.
+- Include an iOS privacy manifest contribution for export presets.
+- Keep saved event values stable when callers edit nested properties.
+
 ## v0.8.0-alpha
 
 - Native clients can request an optional purchase reference for App Store or

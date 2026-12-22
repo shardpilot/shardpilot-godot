@@ -217,7 +217,24 @@ func _enqueue(entry: Dictionary) -> void:
 	_wake.post()
 
 
+## Keep an already-started HTTP exchange moving after the persistence
+## barrier returns. Yield to incoming work, especially resume and shutdown.
+func continue_delivery(step: Callable, budget_ms: int) -> void:
+	var deadline := Time.get_ticks_msec() + budget_ms
+	_mutex.lock()
+	if _stopping:
+		_mutex.unlock()
+		return
+	_jobs.append({"delivery": step, "deadline": deadline})
+	_mutex.unlock()
+	_wake.post()
+
+
 func _loop() -> void:
+	# Only the worker owns the continuation. Ordinary jobs get priority
+	# without resetting its deadline. A newer pause replaces the old one.
+	var delivery := Callable()
+	var deadline := 0
 	_worker_thread_id = OS.get_thread_caller_id()
 	while true:
 		_wake.wait()
@@ -228,8 +245,17 @@ func _loop() -> void:
 				_mutex.unlock()
 				if stopping:
 					return
+				if delivery.is_valid() and Time.get_ticks_msec() < deadline and delivery.call():
+					OS.delay_msec(2)
+					continue
+				delivery = Callable()
 				break
 			var entry: Dictionary = _jobs.pop_front()
+			if entry.has("delivery"):
+				delivery = entry["delivery"]
+				deadline = entry["deadline"]
+				_mutex.unlock()
+				continue
 			if entry.get("tick", false):
 				_tick_queued = false
 			_mutex.unlock()

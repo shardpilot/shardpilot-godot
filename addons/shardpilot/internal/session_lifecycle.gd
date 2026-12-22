@@ -4,17 +4,23 @@ extends RefCounted
 ## that start is accepted. No lifecycle evidence survives a process restart.
 
 var owed_start := false
+var active_ms := 0
+var reported_background := false
 var _observed_id := ""
 var _greatest_ms := -1
 var _backgrounded := false
 var _paused_id := ""
 var _paused_unix_ms := -1
 var _paused_ticks_ms := -1
+var _active_since_ms := -1
 
 
 func accepted(session_id: String, at_ms: int, ticks_ms: int) -> void:
 	if session_id != _observed_id:
 		_observed_id = session_id
+		active_ms = 0
+		_active_since_ms = ticks_ms
+		reported_background = false
 		_greatest_ms = at_ms
 		owed_start = false
 		_paused_id = ""
@@ -28,6 +34,9 @@ func pause(session_id: String, active: bool, sample: Array[int]) -> void:
 	_backgrounded = true
 	if not active or session_id == "" or _paused_id == session_id:
 		return
+	if _active_since_ms >= 0:
+		active_ms += maxi(0, sample[1] - _active_since_ms)
+		_active_since_ms = -1
 	_paused_id = session_id
 	_paused_unix_ms = sample[0]
 	_paused_ticks_ms = sample[1]
@@ -52,7 +61,10 @@ func is_backgrounded() -> bool:
 	return _backgrounded
 
 
-func foreground(clear_pause: bool = true) -> void:
+func foreground(clear_pause: bool = true, ticks_ms: int = -1) -> void:
+	if _backgrounded:
+		_active_since_ms = ticks_ms
+		reported_background = false
 	_backgrounded = false
 	if clear_pause:
 		_paused_id = ""

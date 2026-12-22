@@ -1637,7 +1637,12 @@ func _applied_consent_result(
 func _apply_denial_cleanup() -> bool:
 	_forget_session_identity()
 	_session_lifecycle.denied()
-	var cleared := _queue.size()
+	# A pause snapshots the live queue. The spool count below already
+	# includes those IDs, including copies waiting for a credential.
+	var cleared := 0
+	for event: Dictionary in _queue:
+		if not _spool_index.has(event.event_id):
+			cleared += 1
 	_queue = []
 	if (
 		_in_flight_batch != null
@@ -2302,12 +2307,18 @@ func _enqueue_event(
 		return record_refusal(refusal)
 	_queue.append(event)
 	_analytics_retry._stamp_analytics_intake(self, event)
-	if _queue.size() == 1:
+	if config.source == "client" and event.session_sequence == 1:
+		# The first admission is due on the next pump. Credential and
+		# backoff gates still run before any request can leave.
+		_cadence_due_ms = _clock.ticks_ms()
+	elif _queue.size() == 1:
 		# Arm when an empty queue receives work. Flush, shutdown or denial may
 		# drain it between pump ticks; a new batch must not inherit the old deadline.
 		_cadence_due_ms = _clock.ticks_ms() + _cadence_interval_ms()
 	_session_sequence = event["session_sequence"]
 	_session_lifecycle.accepted(_session_id, stamp, _clock.ticks_ms())
+	if event_name == "app.backgrounded":
+		_session_lifecycle.reported_background = true
 	stats["enqueued"] += 1
 	if opened_lazy_session:
 		_notify_crash_session_opened()
@@ -2452,13 +2463,28 @@ func session_backgrounded(sample: Array[int] = []) -> void:
 		var captured := session_clock_sample() if sample.is_empty() else sample
 		if promotions != null:
 			promotions.display.pause(captured)
+		var entering := not _session_lifecycle.is_backgrounded()
 		_session_lifecycle.pause(_session_id, _session_active, captured)
+		if (
+			entering
+			and _session_active
+			and _session_id != ""
+			and not _session_lifecycle.reported_background
+			and consent_state == CONSENT_GRANTED
+			and _track_gate("app.backgrounded") == ""
+		):
+			_enqueue_event(
+				"app.backgrounded",
+				{"active_seconds": floori(_session_lifecycle.active_ms / 1000.0)},
+				null,
+				_session_lifecycle.end_stamp(captured[0])
+			)
 
 
 func session_resumed() -> Dictionary:
 	# The app is foreground even if queue pressure refuses the boundary.
 	# Keep that old boundary for retry, but do not pause a later replacement.
-	_session_lifecycle.foreground(false)
+	_session_lifecycle.foreground(false, _clock.ticks_ms())
 	var resolved := _resolve_session_boundary(true)
 	if resolved["ok"]:
 		_session_lifecycle.foreground()
@@ -3279,25 +3305,15 @@ func pump() -> void:
 	_pump_cadence_flush()
 
 
-## The idle-cadence batching leg of pump(): publish QUEUED events once the idle cadence
-## has elapsed. Runs AFTER the retry leg above, matching _flush_batches's own
-## resend-before-fresh ordering — retained and spooled work is always older
-## than anything still in the queue.
-##
-## The cadence is deliberately NOT wired to the retry deferrals it shares this
-## function with. That separation is what the flush-cadence requirement asks for, and here it is the
-## SDK's existing shape rather than a change: _pump_publish_retries keeps its
-## own windows, and this clock only ever decides when FRESH events go.
-##
-## Two ways to skip, and they are not the same:
-##   * a cheap known-blocked gate (in flight, our own backoff window, or an
-##     undispatched grant holding the event leg) returns with the deadline
-##     STILL EXPIRED, so the batch goes the moment the gate clears rather than
-##     waiting out another interval;
-##   * an attempt that was made and got nowhere (no credential, a refused
-##     dispatch) re-arms, because retrying it every frame would call the
-##     host's token_provider once per frame for as long as it kept failing.
+## Service fresh events after retained and spooled batches. First admission
+## and pause advance this deadline without changing any retry window.
+## While a grant, in-flight request or backoff blocks delivery, leave the
+## deadline due so the first eligible pump can send.
 func _pump_cadence_flush() -> void:
+	# An explicit flush owns the captured work. Let its poll record a
+	# terminal reply before a diagnostic callback can replace the client.
+	if not _flush_lifecycle._waiters.is_empty() and not _session_lifecycle.is_backgrounded():
+		return
 	if _queue.is_empty():
 		# Nothing queued: disarm. Re-arming happens on the first pump that
 		# sees work, so an idle client holds no deadline at all.
@@ -3311,25 +3327,11 @@ func _pump_cadence_flush() -> void:
 		return
 	if _publish_in_flight or _publish_deferred() or grant_receipt_pending_dispatch():
 		return
-	# Credential readiness BEFORE the owed-write preflight, the same ordering
-	# the retry leg uses: no dispatch is about to happen without one, and the
-	# preflight performs a flushed file write per call while storage is down.
-	#
-	# _can_publish() rather than a _token_request_in_flight gate, because they
-	# answer different questions. A mint being OUTSTANDING does not mean there
-	# is no usable bearer: a token inside its refresh lead carries the batch
-	# while the refresh-ahead mint runs alongside, and gating on the mint
-	# stalled that queue until the token expired — then indefinitely, since
-	# refresh_token() will not ask again while one is outstanding. The retry
-	# leg already drew this distinction; this leg did not.
+	# A bearer may still work during refresh. Check it before retrying
+	# durable writes so a blocked pump never writes on every frame.
 	if not _can_publish():
-		# PENDING is not FAILED. An outstanding mint leaves the deadline
-		# EXPIRED, so the batch goes on the pump after the token lands rather
-		# than waiting out a fresh interval for work publishable a frame
-		# earlier — and it cannot hammer the provider, because refresh_token()
-		# refuses to ask again while one is outstanding. Anything else here is
-		# an attempt that got nowhere, and re-arms: otherwise a failing
-		# token_provider is called once per frame for as long as it fails.
+		# Wait for an outstanding mint. Re-arm after failure to avoid
+		# calling a failing token provider on every frame.
 		if not _token_request_in_flight:
 			_cadence_due_ms = now + _cadence_interval_ms()
 		return
@@ -3339,19 +3341,9 @@ func _pump_cadence_flush() -> void:
 	_settle_cadence_after_drain(now, queued_before)
 
 
-## Spend or renew the deadline the drain above was triggered by.
-##
-## Re-arm only when that drain got NOWHERE. With a real (asynchronous)
-## transport _flush_batches sends ONE batch and returns `pending` with the rest
-## of the queue intact, so re-arming unconditionally capped the client at
-## batch_size events per interval — 25 per 15 s by default, which drops events
-## at QUEUE_LIMIT on a perfectly healthy connection above that rate. The unit
-## fakes complete inline and drain the whole queue in one call, which is
-## exactly why this needed saying out loud rather than testing green.
-##
-## Progress, or a bound worth respecting, leaves the deadline EXPIRED so the
-## next pump continues the same drain the moment it can: the caller's in-flight
-## guard is what keeps that from spinning while a batch is on the wire.
+## Async transports send one batch per pump. Keep a successful drain
+## due until the tail leaves, even if a batch is still in flight.
+## Only a stalled attempt needs a fresh interval.
 func _settle_cadence_after_drain(now: int, queued_before: int) -> void:
 	if _queue.is_empty():
 		# Fully drained: the deadline is SPENT. Disarming here (rather than
@@ -3375,23 +3367,8 @@ func _cadence_interval_ms() -> int:
 	return maxi(1, int(round(float(config["flush_interval_seconds"]) * 1000.0)))
 
 
-## The events-plane retry leg of pump(): re-dispatch the retained batch and
-## drain pending spool chunks once no deferral window holds — through the
-## same credential gate and the grant-receipt dispatch gate as flush (the
-## retry cadence never weakens the grant-dispatch gate: an undispatched grant still
-## precedes any event leg).
-## The owed-durable-write preflight flush() has always run, at the two pump
-## legs that actually DISPATCH — not once per frame.
-##
-## The contract is that a failed identity write, a failed denied/disabled purge
-## and a failed ack-removal rewrite are retried at every DISPATCH POINT, and
-## the cadence made pump() one of those. Running it unconditionally in pump()
-## honoured the contract and bought a much worse problem: with storage down,
-## _retry_identity_persist performs a flushed file write EVERY TICK, so a
-## persistent storage failure became a 60 Hz filesystem-write loop that hitches
-## the host and never succeeds. Called where a leg is about to publish, the
-## guarantee is identical — a dispatch point is where a dispatch happens — and
-## an idle or blocked client costs nothing.
+## Retry failed identity, purge and acknowledgement writes at dispatch
+## points only. A persistent storage failure must not cause a write per frame.
 func _retry_owed_durable_writes() -> void:
 	_retry_identity_persist()
 	_retry_spool_purge()
@@ -3430,23 +3407,16 @@ func _pump_publish_retries() -> void:
 			return
 
 
-## Drain-persist body: the disk-only synchronous persist the
-## lifecycle rows run (pause/background/replacement/actual tree exit — via
-## the bounded blocking drain handoff on threaded runtimes, directly in the
-## handler on the single-threaded driver). Durably captures
-## spool/outbox/state: owed writes retried, the undelivered remnant
-## spooled; never touches the network. The `reason` selects the lifecycle
-## table's sentinel step: quit flavors clear the session sentinel (a clean
-## exit must not report abnormal next launch), "paused" marks the session
-## cleanly-suspended (kill-while-suspended is not abnormal termination).
-## Non-terminal "replace" and "background" drains preserve crash posture.
-## Best-effort by design: failures stay owed/fail-closed exactly as at any
-## other dispatch point.
+## Snapshot the queue, outbox and state synchronously on the owning driver.
+## A clean quit clears the crash sentinel. Pause marks it suspended, while
+## replacement and background preserve it. Failed writes stay owed.
+## Only a new pause or background transition requests delivery afterward.
 func drain_persist(reason: String = "quit", sample: Array[int] = []) -> void:
 	if not initialized or _is_superseded():
 		return
 	if reason == "quit":
 		_end_active_session("app_final", sample)
+	var entering := reason in ["paused", "background"] and not _session_lifecycle.is_backgrounded()
 	if reason in ["paused", "background"]:
 		session_backgrounded(sample)
 	_retry_identity_persist()
@@ -3473,6 +3443,22 @@ func drain_persist(reason: String = "quit", sample: Array[int] = []) -> void:
 			_crash.mark_suspended(_session_id)
 		elif reason == "quit":
 			_crash.clear_sentinel()
+	if entering and not _is_superseded() and config.source == "client":
+		_cadence_due_ms = _clock.ticks_ms()
+		_pump_publish_retries()
+		_pump_cadence_flush()
+
+
+## Only the native worker may continue the HTTP exchange without a frame.
+func advance_pause_delivery() -> bool:
+	if not initialized or _is_superseded() or not _session_lifecycle.is_backgrounded():
+		return false
+	if not _publish_in_flight:
+		return false
+	_transport.pump()
+	_pump_publish_retries()
+	_pump_cadence_flush()
+	return _publish_in_flight
 
 
 # ── durable event spool ─────────────────────────────────────────────────────
@@ -3702,13 +3688,11 @@ func _spool_envelopes(envelopes: Array, ordered_remnant: bool = false) -> bool:
 	var fresh := _fresh_spoolable(envelopes)
 	if fresh.is_empty():
 		return true
-	var combined := _spool_record.duplicate()
-	combined.append_array(fresh)
 	var reordered := _ordered_spool_remnant(envelopes) if ordered_remnant else []
 	var written := (
 		_write_spool_record(reordered)
 		if not reordered.is_empty()
-		else _spool_append_or_rewrite(fresh, combined)
+		else _spool_append_or_rewrite(fresh)
 	)
 	if not written:
 		return false
@@ -3762,9 +3746,10 @@ func _ordered_spool_remnant(envelopes: Array) -> Array:
 ## entries an earlier failed removal parked, and cannot merge a foreign
 ## writer's records — so those states go straight to it. The fast path
 ## removes only the ordinary case: spooling while nothing is owed.
-func _spool_append_or_rewrite(fresh: Array, combined: Array) -> bool:
+## Combine the durable mirror and new entries only when a rewrite is needed.
+func _spool_append_or_rewrite(fresh: Array) -> bool:
 	if _spool_deadline_differs_on_disk() or not _spool_settled.is_empty() or _spool_rewrite_pending:
-		return _write_spool_record(combined)
+		return _write_spool_record(_spool_record + fresh)
 	# ⚠ THE ADMISSION IS INCREMENTAL, and that is load-bearing. Re-measuring
 	# the whole record to apply the caps costs O(backlog) per append — the
 	# cost the format just shed — and reads as a fix because the FILE stopped
@@ -3801,7 +3786,7 @@ func _spool_append_or_rewrite(fresh: Array, combined: Array) -> bool:
 	):
 		# Nothing was adopted, so the mirror still describes what is on disk
 		# and the rewrite starts from an honest view.
-		return _write_spool_record(combined)
+		return _write_spool_record(_spool_record + fresh)
 	_spool_state = work
 	_spool_record = work["live"]
 	# ⚠ ADD FIRST, THEN ERASE. A member of THIS batch can be evicted on

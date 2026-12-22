@@ -951,22 +951,34 @@ func _adopt_spool_shadow(
 	var record := _spool_shadow[ns] as Dictionary
 	var events: Array = record.get("events", []) if record.get("events") is Array else []
 	var clocks: Dictionary = record.get("delivery", {})
-	var records: Array = []
-	for entry: Variant in events:
-		records.append(
-			{"entry": entry, "drop": "", "delivery": clocks.get(entry.get("event_id"), {})}
-		)
-	for entry: Variant in _sanitize_spool_events(fresh):
-		records.append(
-			{"entry": entry, "drop": "", "delivery": delivery.get(entry["event_id"], {})}
-		)
+	# Appends put all drops last. Walk backwards so a drop or the last
+	# occurrence of an id wins, even when the rewrite contained duplicates.
+	# The clock keys double as the set of ids already resolved.
+	var next_clocks := {}
 	for id: Variant in drop_ids:
 		if id is String and id != "":
-			records.append({"entry": null, "drop": id})
-	# Disk and shadow apply the same duplicate-ID and tombstone ordering.
-	var next_clocks := {}
-	record["events"] = _spool_live(records, next_clocks)
-	record["delivery"] = next_clocks.duplicate(true)
+			next_clocks[id] = null
+	var live: Array = []
+	var incoming := _sanitize_spool_events(fresh).duplicate(true)
+	var source := _spool_delivery_for(incoming, delivery)
+	for batch: Array in [incoming, events]:
+		for i in range(batch.size() - 1, -1, -1):
+			var entry: Variant = batch[i]
+			if not (entry is Dictionary):
+				continue
+			var id: Variant = entry.get("event_id")
+			if not (id is String) or id == "" or next_clocks.has(id):
+				continue
+			live.append(entry)
+			next_clocks[id] = source[id] if source.has(id) else {}
+		# Retained events and clocks are already private to this shadow.
+		source = clocks
+	for id: Variant in drop_ids:
+		if id is String and id != "":
+			next_clocks.erase(id)
+	live.reverse()
+	record["events"] = live
+	record["delivery"] = next_clocks
 	_spool_shadow[ns] = record
 
 
