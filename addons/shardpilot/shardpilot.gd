@@ -12,7 +12,8 @@ extends Node
 ## init(config) is explicit: enabling the plugin starts NO traffic and NO IO.
 ## Before init, state-changing calls return {ok: false,
 ## error: "not_initialized"} and getters return their documented
-## empty/absent sentinels.
+## empty/absent sentinels. feature_used(), start_tutorial() and the calls of
+## [ShardPilotGameplay] answer "client_not_initialized", as the other SDKs do.
 ##
 ## Runtime execution model: where the engine reports the
 ## "threads" feature the client core runs on ONE background worker thread —
@@ -38,6 +39,7 @@ const _CLIENT := preload("res://addons/shardpilot/internal/client.gd")
 const _PROGRESSION := preload("res://addons/shardpilot/internal/progression.gd")
 const _TRANSPORT := preload("res://addons/shardpilot/internal/transport.gd")
 const _PURCHASE := preload("res://addons/shardpilot/internal/purchase_reference.gd")
+const _TUTORIAL := preload("res://addons/shardpilot/internal/tutorial.gd")
 const _WORKER := preload("res://addons/shardpilot/internal/worker.gd")
 
 const NOT_INITIALIZED := "not_initialized"
@@ -719,6 +721,20 @@ func screen_view(screen_name: Variant, props: Variant = {}) -> Dictionary:
 	return _call_core(func() -> Dictionary: return _client.screen_view(screen_name, props))
 
 
+func feature_used(feature_key: Variant, props: Variant = {}) -> Dictionary:
+	if _client == null:
+		return {"ok": false, "error": _TUTORIAL.NO_CLIENT}
+	return _call_core(func() -> Dictionary: return _client.feature_used(feature_key, props))
+
+
+func start_tutorial(tutorial_id: Variant, options: Variant = {}) -> ShardPilotTutorial:
+	if _client == null:
+		return _TUTORIAL.make_refused(_TUTORIAL.NO_CLIENT)
+	return _call_core(
+		func() -> ShardPilotTutorial: return _client.start_tutorial(self, tutorial_id, options)
+	)
+
+
 ## Typed progression verb: emits the canonical `level_start`. level_id is a
 ## non-empty String and attempt an integer in 1..65535; extras in props
 ## ride along with the typed keys winning. The refusals are
@@ -1135,6 +1151,22 @@ func _crash_call(op: Callable, not_configured: Dictionary) -> Dictionary:
 ## Whether an initialized client is live (crash-facade pre-init check).
 func _has_client() -> bool:
 	return _client != null
+
+
+## Internal seam for ShardPilotGameplay and stateful handles: runs `op(client)`
+## on the owning thread when initialized, or returns `fallback`.
+func _gameplay_call(op: Callable, fallback: Variant) -> Variant:
+	if _client == null:
+		return fallback
+	return _call_core(func() -> Variant: return op.call(_client))
+
+
+## Internal seam for handles bound to a specific client instance: returns
+## `fallback` if that client has since been shut down or replaced.
+func _gameplay_call_for(owner: Variant, op: Callable, fallback: Variant) -> Variant:
+	if _client == null or _client != owner:
+		return fallback
+	return _call_core(func() -> Variant: return op.call())
 
 
 ## Register the crash plane's Logger sink with the engine (main thread; at

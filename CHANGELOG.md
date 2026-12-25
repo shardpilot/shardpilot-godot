@@ -1,5 +1,27 @@
 # Changelog
 
+## v0.11.0-alpha
+
+- Added core `screen_view()` (with automatic `previous_screen_name`),
+  `feature_used()`, `start_tutorial()`, and the optional `ShardPilotGameplay`
+  layer (`start_progression()`, `restore_progression()`, `current_progression()`,
+  `finish()`, `reopen()`, `earn()`, and `spend()`).
+- Fixed first-visit session splitting: `session_start()` now announces a
+  session already opened by a tutorial, progression, resource call, or
+  promotion instead of ending it and starting a second visit, and background
+  gameplay calls stay in the paused session with their own call time.
+- Fixed orphaned `progression_end` events around consent: reopening a round
+  finished before consent, or restoring a progression started before consent
+  after a restart, now sends a late `progression_start` before the end while
+  prior-granted restores send no duplicate start.
+- Fixed offline event loss on locked or nearly full disks: launch rewrites that
+  add no events leave the file untouched and retry later, temporary file locks
+  retry the whole record before evicting, and tight disks drop only the minimum
+  number of oldest events needed to fit.
+- Added diagnostic and warning log reporting when waiting starts are dropped at
+  the waiting-starts capacity limit, and let `shutdown()` keep draining later
+  batches after a permanent server refusal when unsent events cannot be saved.
+
 ## v0.10.2-alpha
 
 - Saved retry waits across relaunches (analytics spool `Retry-After`, pending

@@ -32,7 +32,7 @@ func remember_receipts(c: Variant) -> void:
 
 func begin_flush(c: Variant, deadline: int) -> Dictionary:
 	prune()
-	var waiter := {"ids": live_ids(c), "error": "", "deadline": deadline}
+	var waiter := {"ids": live_ids(c), "error": "", "goes_on": false, "deadline": deadline}
 	_waiters.append(waiter)
 	return waiter
 
@@ -46,21 +46,28 @@ func prune() -> void:
 func poll_flush(c: Variant, waiter: Dictionary) -> Dictionary:
 	if not c.initialized or c._is_superseded():
 		return _reply(c, waiter, "shutdown", true)
-	if waiter["error"] != "":
+	if _refused(c, waiter):
 		return _reply(c, waiter, waiter["error"], true)
 	var step: Dictionary = c._flush()
-	if waiter["error"] != "":
-		return _reply(c, waiter, waiter["error"], true)
-	if not _pending(c, waiter):
+	if not _pending(c, waiter) or _refused(c, waiter):
 		# Local consent purges and retry-age expiry complete the fence too.
 		# Their counters/diagnostics carry the loss.
-		return _reply(c, waiter, "", true)
+		return _reply(c, waiter, waiter["error"], true)
 	var code := (
 		"consent_receipt_pending" if step["error"] == "consent_receipt_pending" else "pending"
 	)
 	if not c._spool_undelivered(waiter["ids"]):
 		code = "spool_persist_failed"
 	return _reply(c, waiter, code, false)
+
+
+## A batch that the server refuses for good answers a flush. It does not end a close
+## that has more to send, unless the next launch has all of that on its disk.
+func _refused(c: Variant, waiter: Dictionary) -> bool:
+	if waiter["error"] == "" or waiter["goes_on"]:
+		return false
+	waiter["goes_on"] = closing and not c._spool_undelivered()
+	return not waiter["goes_on"]
 
 
 func _reply(c: Variant, waiter: Dictionary, code: String, done: bool) -> Dictionary:
@@ -97,8 +104,9 @@ func begin_shutdown(c: Variant) -> Dictionary:
 	if c._is_superseded():
 		return c._result("shutdown")
 	if not closing:
+		var follows: bool = c._waiting.admit_all(c)
 		closing = true
-		_begin_result = c._end_active_session("app_final")
+		_begin_result = c._end_active_session("app_final", follows)
 	return _begin_result.duplicate(true)
 
 
@@ -178,6 +186,8 @@ func shutdown(c: Variant, flushed: Dictionary = {}) -> Dictionary:
 			)
 	if c._crash != null:
 		c._crash.on_clean_shutdown()
+	c._tutorials.clear()
+	c._gameplay_hooks = null
 	c.initialized = false
 	_close_result = result.duplicate(true)
 	return result.duplicate(true)

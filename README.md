@@ -1,6 +1,6 @@
 # ShardPilot Godot SDK
 
-Pure-GDScript SDK v0.10.2-alpha for consent-first analytics, remote config,
+Pure-GDScript SDK v0.11.0-alpha for consent-first analytics, remote config,
 Promotions, and crash reporting. Requires **Godot 4.5** or later. See [version.gd](addons/shardpilot/version.gd)
 for the SDK version and supported engine minors, and the [changelog](CHANGELOG.md)
 for release notes.
@@ -62,6 +62,14 @@ Run the scene and choose **Allow**. Open **Data → DebugView** and select the
 same app and environment. Find `quickstart.completed` and check for an accepted
 verdict.
 
+## Connect a game with an AI coding tool
+
+Point Claude Code, Cursor or another tool at
+[`.claude/skills/connect-a-game/SKILL.md`](.claude/skills/connect-a-game/SKILL.md).
+It is one page: what every game sends, with the calls, and the check that all of
+it has arrived. The archive that you install holds the addon only, so give the
+tool the link to the page.
+
 ## Attach a purchase reference
 
 With a publishable key and `purchase_reference_enabled` set to `true`, call
@@ -70,6 +78,23 @@ Pass the returned UUID to App Store `appAccountToken` or Google Play
 `obfuscatedAccountId`. If you receive `consent_required`, check the
 installation's recorded analytics grant. See [purchase references](docs/configuration.md#purchase-references)
 and [consent delivery](docs/privacy.md).
+
+## Follow a level and its rewards
+
+After the player has allowed analytics, `ShardPilotGameplay` follows what begins
+and ends in your game, and what the player earns and spends:
+
+```gdscript
+var level := ShardPilotGameplay.start_progression("level", "forest_1", {"index": 1, "attempt": 1})
+ShardPilotGameplay.earn("coins", 50, "level_reward", {"balance_after": 350, "progression": level})
+level.finish("success", {"score": 1250})
+```
+
+The kind is your own word for it, such as `level`, `match` or `quest`. The result has
+no default: `success`, `failure`, `draw`, `abandoned` or `ended`. For the first steps
+of a new player call `ShardPilot.start_tutorial("first_steps")`, also before the player
+has answered about analytics. `ShardPilot.screen_view()` and `ShardPilot.feature_used()`
+serve every app. See [when gameplay calls go out](docs/configuration.md#when-gameplay-calls-go-out).
 
 ## Show promotions
 

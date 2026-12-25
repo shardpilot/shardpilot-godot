@@ -12,7 +12,8 @@ var _reported: Dictionary = {}
 
 func _stamp_analytics_intake(c: Variant, event: Dictionary) -> void:
 	delivery[event["event_id"]] = {"intake_ms": c._clock.unix_ms()}
-	if delivery.size() > c.QUEUE_LIMIT + c._spool_record.size() + 2 * int(c.config["batch_size"]):
+	var live: int = maxi(c.QUEUE_LIMIT, c._queue.size()) + c._spool_record.size()
+	if delivery.size() > live + 2 * int(c.config["batch_size"]):
 		_prune_analytics_delivery(c)
 
 

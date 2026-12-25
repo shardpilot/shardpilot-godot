@@ -945,10 +945,12 @@ static func _spool_read_limit(max_events: int, max_bytes: int) -> int:
 ## Replace the persisted spool with `events` (oldest first), enforcing the
 ## count cap and the approximate-bytes budget by evicting the OLDEST entries
 ## first; the byte budget is clamped to MAX_SPOOL_FILE_BYTES (fleet-parity
-## bound, see the constant). A write that still fails evicts one oldest
-## entry at a time and retries until success or empty. Returns the Array
-## actually persisted (possibly shorter after eviction), or null when the
-## durable write failed outright.
+## bound, see the constant). A write that the disk refuses evicts the oldest
+## and tries again until the record fits, and then the whole record once more: a
+## file that was only locked takes it now. With `whole` it evicts nothing: the file
+## holds all of `events` already, and a smaller record would only lose some of them.
+## Returns the Array actually persisted (possibly shorter after eviction), or null
+## when the durable write failed outright.
 func save_spool(
 	scope: Dictionary,
 	events: Array,
@@ -956,22 +958,60 @@ func save_spool(
 	max_bytes: int = SPOOL_DEFAULT_MAX_BYTES,
 	retry_after_until_ms: int = -1,
 	delivery: Dictionary = {},
-	retry_after_set_at_ms: int = -1
+	retry_after_set_at_ms: int = -1,
+	whole: bool = false
 ) -> Variant:
 	_assert_owner()
 	var state := {"live": [], "sizes": [], "total": 0}
 	spool_admit(state, events, max_events, max_bytes)
 	var kept: Array = state["live"]
-	# The estimate ignores serialization overhead; evict-one-and-retry keeps
-	# the fleet-parity contract that a failing write converges to a smaller
-	# record or reports the backend unavailable.
-	while true:
-		if _write_spool(scope, kept, retry_after_until_ms, delivery, retry_after_set_at_ms):
-			return kept
-		if kept.is_empty():
-			return null
-		kept.pop_front()
+	# The estimate ignores serialization overhead. A refused write probes with
+	# growing drops until the record fits (so a full disk costs O(log N) tries),
+	# re-checks the whole record in case the file was only locked, then narrows
+	# to the exact smallest drop so no more events are evicted than needed.
+	var all := kept
+	if _write_spool(scope, all, retry_after_until_ms, delivery, retry_after_set_at_ms):
+		return all
+	if whole or all.is_empty():
+		return null
+	var failed := 0
+	var evict := 1
+	var total := all.size()
+	while failed < total:
+		var step := mini(evict, ceili((total - failed) / 2.0))
+		var drop := failed + step
+		if _write_spool(
+			scope, all.slice(drop), retry_after_until_ms, delivery, retry_after_set_at_ms
+		):
+			if _write_spool(scope, all, retry_after_until_ms, delivery, retry_after_set_at_ms):
+				return all
+			return _narrow_spool_fit(
+				scope, all, failed, drop, retry_after_until_ms, delivery, retry_after_set_at_ms
+			)
+		failed = drop
+		evict *= 2
 	return null
+
+
+func _narrow_spool_fit(
+	scope: Dictionary,
+	all: Array,
+	failed: int,
+	fits: int,
+	retry_after_until_ms: int,
+	delivery: Dictionary,
+	retry_after_set_at_ms: int
+) -> Array:
+	while failed + 1 < fits:
+		@warning_ignore("integer_division")
+		var mid := (failed + fits) / 2
+		if _write_spool(
+			scope, all.slice(mid), retry_after_until_ms, delivery, retry_after_set_at_ms
+		):
+			fits = mid
+		else:
+			failed = mid
+	return all.slice(fits)
 
 
 ## Drop the whole spool — envelopes and any stored deadline. The purge is a

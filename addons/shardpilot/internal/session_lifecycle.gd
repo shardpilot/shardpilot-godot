@@ -6,7 +6,11 @@ extends RefCounted
 var owed_start := false
 var active_ms := 0
 var reported_background := false
+## The system paused the application: from now on it may end the process without
+## another word, so what is accepted is stored at once.
+var suspended := false
 var _observed_id := ""
+var _first_ms := -1
 var _greatest_ms := -1
 var _backgrounded := false
 var _paused_id := ""
@@ -21,6 +25,7 @@ func accepted(session_id: String, at_ms: int, ticks_ms: int) -> void:
 		active_ms = 0
 		_active_since_ms = ticks_ms
 		reported_background = false
+		_first_ms = at_ms
 		_greatest_ms = at_ms
 		owed_start = false
 		_paused_id = ""
@@ -66,6 +71,7 @@ func foreground(clear_pause: bool = true, ticks_ms: int = -1) -> void:
 		_active_since_ms = ticks_ms
 		reported_background = false
 	_backgrounded = false
+	suspended = false
 	if clear_pause:
 		_paused_id = ""
 
@@ -80,10 +86,26 @@ func denied() -> void:
 	# A later accepted session still starts its own pause if no resume arrived.
 	owed_start = false
 	_observed_id = ""
+	_first_ms = -1
 	_greatest_ms = -1
 	_paused_id = ""
 	_paused_unix_ms = -1
 	_paused_ticks_ms = -1
+
+
+## The time of a gameplay or tutorial call. A pause that lasts too long has ended its
+## session at the deadline, so what still comes in for that session in the background
+## carries no later time.
+func gameplay_call_ms(now_ms: int, timeout_ms: int) -> int:
+	if not _backgrounded or _paused_id == "":
+		return now_ms
+	return mini(now_ms, _paused_unix_ms + timeout_ms)
+
+
+## The time of a call whose event goes out later: never before its session began
+## and never after now, also when the clock was set back since.
+func stamp_of_call(session_id: String, at_ms: int, now_ms: int) -> int:
+	return mini(maxi(at_ms, _first_ms) if session_id == _observed_id else at_ms, now_ms)
 
 
 func start_stamp(now_ms: int) -> int:

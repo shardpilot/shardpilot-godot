@@ -457,6 +457,11 @@ the SDK's frame pump; fresh events also publish at the configured idle cadence.
 not extend its fence. Local denial purge or retry-age expiry completes a fence
 successfully with loss counters/diagnostics, not a delivery guarantee. Undelivered
 captured items that cannot be persisted return `spool_persist_failed`.
+A disk without room for new events gives up the oldest saved ones for them, twice as
+many each time, until the record fits. The whole record is then tried once more,
+because the file may only have been locked for a moment. Every other write of the
+spool, such as the one at launch, leaves the saved file as it is when the disk refuses
+it, and is repeated later: the file holds all of those events already.
 `await shutdown(timeout_seconds = 10.0)` ends once and waits for its final flush,
 then tears down even when persistence fails. At a full queue the final session
 end can ride the durable spool. Network timeout with durable retention returns
@@ -518,7 +523,9 @@ engine platform, independent of the caller's event `platform` metadata.
 A shorter stay keeps the session. At or beyond the deadline, foregrounding or
 the next valid host event enqueues `app.session_ended` with reason `idle_timeout`,
 then immediately `app.session_started` with a new ID and sequence 1, before
-that host event. The end is stamped at
+that host event. A gameplay or tutorial call in the background is not such an event:
+it stays in the paused session, see
+[When gameplay calls go out](#when-gameplay-calls-go-out). The end is stamped at
 `max(latest accepted event, min(pause + timeout, now))`: a backward wall-clock
 correction cannot put the deadline beyond now, except when preserving the
 accepted-event lower bound requires it. A session opened while still in the
@@ -529,7 +536,9 @@ silence never ends a session. Startup foreground signals create no session.
 `session_end(reason = "session_end")` ends an active session without opening a
 replacement. It returns success without an event when no session is active; a
 non-string reason is refused as `invalid_reason`. Explicit `session_start()`
-ends an active session first with reason `session_start`. Both verbs preserve an
+ends an active session first with reason `session_start`, unless a tutorial, a
+progression, a resource call or a promotion opened that session by itself: then it is
+the same visit, and the start is announced in it. Both verbs preserve an
 already expired background deadline as `idle_timeout`. If the old end cannot be
 queued or durably captured, the call refuses and retains the old session for
 retry. A replacement start can itself be refused after the old end was accepted;
@@ -588,6 +597,76 @@ during such suspension cannot be reconstructed. A forward wall-clock jump can
 make the wall-time fallback expire early. Physical mobile/Web suspension
 and desktop window-manager notification delivery require device/export evidence;
 headless notification scenes establish the SDK's handling, not those signals.
+
+## When gameplay calls go out
+
+This is about `ShardPilot.start_tutorial()` and `ShardPilotGameplay`. Their calls
+answer at once, and some of their events go out later. `ok: true` means that the
+event will be sent, unless the player says no before that. A refusal changes nothing:
+the object stays as it was, and the game can make the call again.
+
+**A full queue** answers `queue_full` to `finish()`, `step()`, `complete()` and
+`skip()`. A start that meets one gives an object that works. Its start goes out by
+itself when there is room, once, with the properties and the time of the call. As
+many starts wait as the queue holds events (1,000); one more gives an object that
+refuses. What waits leaves a tenth of the queue to new calls.
+
+**Sums.** `earn()` and `spend()` without own `props` add up. A sum goes out a minute
+after its first call and carries the time of its last one. At most 64 sums wait.
+While the queue is full, a call that would open one more answers `queue_full`;
+while it has room, the oldest goes out early.
+
+**Size.** Every text of these calls has at most 128 characters. An event has at most
+2,048 bytes, counted in the finished UTF-8 JSON, so four texts of 128 Japanese
+letters are too large together. A call whose event would not fit is refused with
+`event_too_large`, also when that event would go out later.
+
+**Player, session and time.** Each event belongs to the player and the session of its
+call. Sums and waiting starts therefore enter the queue before the session ends, at a
+pause, at `persist()`, at `shutdown()` and when the scene tree exits, even when the
+queue is full. Sums also do so before `identify()` and `set_anonymous_id()` take
+effect. A start that still waits then is dropped and counted in `dropped`, and so it
+is by a new consent answer: its call was refused, so it is never sent as something
+else.
+
+**In the background** a call belongs to the session that was paused, however long the
+pause lasts, so a minimised game that plays on makes no visits. Its event carries the
+time of the call, at the latest the end of that session: `session_timeout_seconds`
+after the pause. `track()`, `screen_view()` and `feature_used()` begin a new session
+after that, as ever. From the moment the system pauses the application, the offline
+spool also stores every accepted event at once, because the system may end the process
+without another word.
+
+**Consent.** A tutorial or a progression that begins before the answer works, and
+nothing is sent. If it is still open when the player says yes, its start goes out
+with `late: true`. That opens the session, and the `session_start()` of the game that
+follows is the start of the same visit. A denial ends everything that is open for
+good: such an object answers `consent_denied` also after a later yes, and so does an
+`earn()`, a `spend()` or a new progression that names it.
+
+**Shutdown** sends all that waits before the end of the session. A delivery that fails
+for a passing reason is repeated until the deadline. After a batch that the server
+refuses for good the rest still goes out, and the result carries that error. With the
+offline spool the rest is saved instead, for the next launch.
+
+**Without a client**, before `init()` and after `shutdown()`, these calls and
+`feature_used()` answer `client_not_initialized`. An object lives as long as its
+client: when that is closed, the object answers `shutdown`. The other calls of
+`ShardPilot` answer `not_initialized`.
+
+**What a progression shows.** `id`, `kind`, `name` and what its start was given:
+
+| Member | Given as | Rule | When not given |
+| --- | --- | --- | --- |
+| `index` | `"index"` | a whole number from 0 to 4,294,967,295 | `null` |
+| `attempt` | `"attempt"` | a whole number from 1 to 4,294,967,295 | `null` |
+| `mode` | `"mode"` | at most 128 characters | `""` |
+| `parent_id` | `"parent"` | another progression, or its ID | `""` |
+
+`late` is `true` when it began before the consent answer; its start and its end then
+carry `late: true`. `elapsed_ms`, `continues` and `ended` change while it runs. An
+object that refuses has `refused` set and says why in `error`; it shows none of the
+members above. The start and the end of a progression send the same values.
 
 ## Per-decision notice IDs
 

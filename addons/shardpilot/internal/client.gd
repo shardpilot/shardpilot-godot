@@ -35,6 +35,8 @@ const RejectionHistory := preload("res://addons/shardpilot/internal/rejection_hi
 const SessionLifecycle := preload("res://addons/shardpilot/internal/session_lifecycle.gd")
 const Storage := preload("res://addons/shardpilot/internal/storage.gd")
 const Transport := preload("res://addons/shardpilot/internal/transport.gd")
+const TutorialCore := preload("res://addons/shardpilot/internal/tutorial.gd")
+const WaitingWork := preload("res://addons/shardpilot/internal/waiting_work.gd")
 const Compression := preload("res://addons/shardpilot/internal/compression.gd")
 
 ## Consent states. Both denial flavors are treated identically by every
@@ -139,6 +141,10 @@ const _OPTIONAL_STRING_KEYS: Array[String] = [
 	"crash_key",
 ]
 
+## Denials that this process has seen. An object made before the last one is dead
+## for good, also when the client was replaced since.
+static var _consent_denial_epoch := 0
+
 ## "" when construction succeeded; otherwise the init error code (the
 ## facade surfaces it and discards the instance). A failed construction
 ## performs no IO and no traffic.
@@ -214,6 +220,7 @@ var _publish_backoff_attempt := 0
 ## retries independently of the events plane.
 var _outbox: Array = []
 var _outbox_dirty := false
+var _had_prior_grant := false
 var _consent_held_grants: Dictionary = {}
 ## The identity-persist chain (denial marker ->
 ## record -> marker removal) is owed a re-run — armed when any chain step
@@ -334,6 +341,14 @@ var _rc_transport_dep: Variant = null
 var _promotion_transport: Variant
 var _crash_transport_dep: Variant = null
 var _crash_overrides: Dictionary = {}
+var _previous_screen_name := ""
+var _tutorials: Array = []
+var _waiting := WaitingWork.new()
+## The session that the SDK's own events have opened, as when a start from before the
+## answer goes out. The game's session start that follows announces it and opens no
+## second one.
+var _unannounced_session_id := ""
+var _gameplay_hooks: Variant = null
 
 
 func _init(raw_config: Variant, deps: Dictionary = {}, defer_boot: bool = false) -> void:
@@ -819,6 +834,7 @@ func _boot() -> void:
 	# denied, and the spool gate must read the FINAL consent state.
 	_boot_outbox()
 	_boot_denial_receipt_guard()
+	_had_prior_grant = consent_state == CONSENT_GRANTED
 	# Seed the decision sequence above any retained receipt (and any pre-override
 	# record) AFTER the denial-receipt guard so future decisions for a replacement
 	# actor always mint strictly above retained historic receipts.
@@ -1357,7 +1373,10 @@ func identify(new_user_id: Variant) -> Dictionary:
 		# (Variant params across the public surface).
 		return _result("invalid_user_id")
 	var subject: String = new_user_id as String
-	if _mode_b() and subject != user_id and _user_events_pending_for_other(subject):
+	var changed := subject != user_id
+	if changed:
+		_waiting.admit_for_player(self)
+	if _mode_b() and changed and (_user_events_pending_for_other(subject) or _waiting.has_starts()):
 		# Fleet rule: a Mode B identity CHANGE is
 		# REFUSED while event work snapshotted to another verified user
 		# remains undrained (queued, retained/in flight, or on the loaded
@@ -1374,7 +1393,7 @@ func identify(new_user_id: Variant) -> Dictionary:
 		# regardless of the verified subject), and Mode A is untouched
 		# wholesale. Supersedes the drop arm: nothing is dropped.
 		return _result("events_pending")
-	if _mode_b() and subject != user_id:
+	if _mode_b() and changed:
 		# The cached JWT — and any mint still in flight — belongs to the
 		# PREVIOUS identity. The verified receipt actor IS the token subject
 		# (consent-floor.md: the platform rejects an actor/subject mismatch
@@ -1386,8 +1405,10 @@ func identify(new_user_id: Variant) -> Dictionary:
 		# work is still undrained, so it can never strand a previous user's
 		# envelopes under the next session's mint.
 		_invalidate_cached_token()
-	purchase_epoch += int(subject != user_id)
+	purchase_epoch += int(changed)
 	user_id = subject
+	if changed:
+		_waiting.drop_starts(self)
 	if _mode_b():
 		if not _consent_unreadable_imposed:
 			# NEVER re-key an imposed denial: _maybe_rekey_verified_actor reads
@@ -1408,6 +1429,8 @@ func set_anonymous_id(new_anonymous_id: Variant) -> Dictionary:
 	if not _valid_identity(new_anonymous_id, true):
 		return _result("invalid_anonymous_id")
 	var rotated_to: String = new_anonymous_id as String
+	if rotated_to != anonymous_id:
+		_waiting.admit_for_player(self)
 	# Mode B tokens are minted bound to the CURRENT anonymous id. Rotating
 	# while any work bound to the OLD anon is pending (queued/in-flight
 	# events, an async mint, retained receipts, loaded spool envelopes) would
@@ -1429,6 +1452,7 @@ func set_anonymous_id(new_anonymous_id: Variant) -> Dictionary:
 			or _token_request_in_flight
 			or consent_outbox_pending()
 			or _spool_pending()
+			or _waiting.has_starts()
 		)
 	):
 		return _result("events_pending")
@@ -1455,7 +1479,9 @@ func set_anonymous_id(new_anonymous_id: Variant) -> Dictionary:
 		# the next publish mints one bound to the new anon.
 		_invalidate_cached_token()
 	if rotated_to != previous:
+		_had_prior_grant = false
 		purchase_epoch += 1
+		_waiting.drop_starts(self)
 		# The crash plane's armed sentinel snapshots the crash ACTOR; a
 		# rotation moves the current launch under a new actor and the
 		# snapshot follows it durably, exactly like the session-id stamp
@@ -1582,6 +1608,10 @@ func set_consent(decision: Variant, notice: Variant = null) -> Dictionary:
 		return _result("consent_notice_invalid")
 	if granted and consent_denied_state(consent_state) and config["source"] == "client":
 		_session_lifecycle.owed_start = true
+	if granted:
+		# A start that waits belongs to the earlier answer: it goes now or never.
+		_waiting.flush_starts(self)
+		_waiting.drop_starts(self)
 	consent_state = next_state
 	_consent_notice = copied_notice if copied_notice != null else {}
 	# A new decision ends any unread-storage imposition and opens a re-key epoch.
@@ -1598,6 +1628,7 @@ func set_consent(decision: Variant, notice: Variant = null) -> Dictionary:
 	_open_rekey_epoch()
 	var purged := true
 	if not granted:
+		_had_prior_grant = false
 		if _remote_config != null:
 			_remote_config.retire_queued_identities()
 		purged = _apply_denial_cleanup()
@@ -1622,6 +1653,10 @@ func set_consent(decision: Variant, notice: Variant = null) -> Dictionary:
 			# outbox warning; a seed write that actually fails is identity debt.
 			if not _outbox_dirty:
 				identity_safe = not _identity_persist_owed
+	if granted:
+		TutorialCore.on_consent_granted(self)
+		if _gameplay_hooks != null:
+			_gameplay_hooks.on_consent_granted()
 	return _applied_consent_result(
 		purged, identity_safe, receipt_safe, actor_valid, copied_notice != null
 	)
@@ -1670,6 +1705,12 @@ func _applied_consent_result(
 ## Godot v1 exposes no runtime sampling surface (no observe_* API), so the
 ## defold sampled-signals drop has nothing to clear by construction.
 func _apply_denial_cleanup() -> bool:
+	_previous_screen_name = ""
+	_consent_denial_epoch += 1
+	_waiting.drop_starts(self)
+	TutorialCore.on_denied(_tutorials)
+	if _gameplay_hooks != null:
+		_gameplay_hooks.on_consent_denied()
 	_forget_session_identity()
 	_session_lifecycle.denied()
 	# A pause snapshots the live queue. The spool count below already
@@ -2264,7 +2305,7 @@ func track(
 	var schema_version := Envelope.selected_schema_version(options)
 	if schema_version < 0:
 		return record_refusal("schema_version_invalid")
-	return _track_event(event_name, props, context, schema_version)
+	return _track_own(event_name, props, context, schema_version)
 
 
 ## The typed facade validates ad properties before using this reserved producer.
@@ -2272,7 +2313,7 @@ func track_ad_impression_revenue(props: Dictionary) -> Dictionary:
 	var gate := _track_gate("ad_impression_revenue")
 	if gate != "":
 		return _result(gate)
-	return _track_event("ad_impression_revenue", props, {})
+	return _track_own("ad_impression_revenue", props, {})
 
 
 func record_promotion_event(name: String, props: Dictionary, at_ms: int) -> void:
@@ -2286,11 +2327,24 @@ func record_promotion_event(name: String, props: Dictionary, at_ms: int) -> void
 		_enqueue_event(name, props, null, at_ms, 1)
 
 
+## An event that the game tracks itself. A session that it opens is replaced by the
+## game's next session start.
+func _track_own(
+	event_name: String, props: Variant, context: Variant, schema_version: int = 1
+) -> Dictionary:
+	var opens := _session_id == ""
+	var sent := _track_event(event_name, props, context, schema_version)
+	if opens:
+		_unannounced_session_id = ""
+	return sent
+
+
 func _track_event(
 	event_name: String,
 	props: Variant,
 	context: Variant,
-	schema_version: int = Envelope.SCHEMA_VERSION
+	schema_version: int = Envelope.SCHEMA_VERSION,
+	gameplay_call: bool = false
 ) -> Dictionary:
 	# Non-Dictionary inputs are absent. Props still serialize as an object,
 	# while empty/absent context is omitted. Snapshot before session effects.
@@ -2309,20 +2363,25 @@ func _track_event(
 		# An empty context is omitted from the envelope (reference-SDK wire
 		# shape: absent, never an empty object).
 		context_value = null
-	var boundary := _resolve_session_boundary(true)
-	if not boundary["ok"]:
-		return boundary
-	return _enqueue_event(event_name, props_copy["value"], context_value, -1, schema_version)
+	if not (gameplay_call and _is_paused_session()):
+		var boundary := _resolve_session_boundary(true)
+		if not boundary["ok"]:
+			return boundary
+	var at_ms := gameplay_call_ms() if gameplay_call else -1
+	return _enqueue_event(event_name, props_copy["value"], context_value, at_ms, schema_version)
 
 
 ## Already validated/snapshotted. Internal boundary events use this admission
 ## path without recursively resolving the boundary they are trying to close.
+## `past_limit` is for what a gameplay call left waiting, and for the event that
+## ends its time: both were accepted before, so a full queue takes them as well.
 func _enqueue_event(
 	event_name: String,
 	props: Variant,
 	context_value: Variant,
 	at_ms: int = -1,
-	schema_version: int = Envelope.SCHEMA_VERSION
+	schema_version: int = Envelope.SCHEMA_VERSION,
+	past_limit: bool = false
 ) -> Dictionary:
 	# The server requires session_id for non-backend sources; lazily open a
 	# session so one is always present (an explicit session_start renews it).
@@ -2335,7 +2394,7 @@ func _enqueue_event(
 	var stamp := _clock.unix_ms() if at_ms < 0 else at_ms
 	var event := _new_event(event_name, props, context_value, stamp, schema_version)
 	var refusal := Envelope.admission_error(config, event)
-	if refusal == "" and _queue.size() >= QUEUE_LIMIT:
+	if refusal == "" and _queue.size() >= QUEUE_LIMIT and not past_limit:
 		refusal = "queue_full"
 	if refusal != "":
 		if opened_lazy_session:
@@ -2363,7 +2422,10 @@ func _enqueue_event(
 		_session_lifecycle.reported_background = true
 	stats["enqueued"] += 1
 	if opened_lazy_session:
+		_unannounced_session_id = _session_id
 		_notify_crash_session_opened()
+	if _session_lifecycle.suspended:
+		_spool_envelopes([Envelope.build(config, event, "")])
 	return _result("")
 
 
@@ -2390,6 +2452,16 @@ func _new_event(
 	}
 
 
+## Whether an event of this call is too large, also when it goes out later, as one
+## of many in a session that is still to open. A call is refused, never its event.
+func size_error(event_name: String, props: Dictionary, schema_version: int) -> String:
+	var event := _new_event(event_name, props, null, -1, schema_version)
+	event["session_sequence"] = 1000000000
+	if event["session_id"] == "" and config["source"] != "backend":
+		event["session_id"] = "session-" + event["event_id"]
+	return Envelope.admission_error(config, event)
+
+
 ## Refusals never enter the queue. Empty/non-String names retain precedence
 ## over consent, which opens the pipeline only for future events.
 func _track_gate(event_name: Variant, terminal: bool = false) -> String:
@@ -2414,23 +2486,20 @@ func _track_gate(event_name: Variant, terminal: bool = false) -> String:
 
 
 func screen_view(screen_name: Variant, props: Variant = {}) -> Dictionary:
-	# Gate BEFORE touching the caller's props: a pre-consent call is
-	# dropped without walking user data. The merge is a SHALLOW copy — it
-	# adds screen_name without mutating the caller, and the nested values
-	# (screen_name itself included) are snapshotted and validated by
-	# track()'s bounded _copy_snapshot exactly as for a plain track().
-	# Non-Dictionary props are absent (defold parity). The old deep
-	# duplicate did unbounded work — and tripped the engine's recursion
-	# guard on a cyclic map — before the gates ever ran.
-	var gate := _track_gate("app.screen_view")
-	if gate != "":
-		return _result(gate)
-	var merged: Dictionary = (props as Dictionary).duplicate(false) if props is Dictionary else {}
-	merged["screen_name"] = screen_name
-	return track("app.screen_view", merged)
+	return TutorialCore.screen_view(self, screen_name, props)
 
 
-func session_start(props: Variant = {}) -> Dictionary:
+func feature_used(feature_key: Variant, props: Variant = {}) -> Dictionary:
+	return TutorialCore.feature_used(self, feature_key, props)
+
+
+func start_tutorial(
+	facade: Variant, tutorial_id: Variant, options: Variant = {}
+) -> ShardPilotTutorial:
+	return TutorialCore.start(self, facade, tutorial_id, options)
+
+
+func session_start(props: Variant = {}, past_limit: bool = false) -> Dictionary:
 	var gate := _track_gate("app.session_started")
 	if gate != "":
 		return _result(gate)
@@ -2438,26 +2507,35 @@ func session_start(props: Variant = {}) -> Dictionary:
 	if copied["error"] != "":
 		stats["dropped"] += 1
 		return _result(copied["error"])
-	var boundary := _end_active_session("session_start")
-	if not boundary["ok"]:
-		return boundary
+	var same_visit := (
+		_session_active and _session_id == _unannounced_session_id and _session_deadline() < 0
+	)
+	if not same_visit:
+		var boundary := _end_active_session("session_start", past_limit)
+		if not boundary["ok"]:
+			return boundary
 	var previous_id := _session_id
 	var previous_sequence := _session_sequence
 	var previous_active := _session_active
-	_session_id = "session-" + _ids.uuid_v4()
-	_session_sequence = 0
-	_session_active = true
+	if not same_visit:
+		_session_id = "session-" + _ids.uuid_v4()
+		_session_sequence = 0
+		_session_active = true
 	var tracked := _enqueue_event(
 		"app.session_started",
 		copied["value"],
 		null,
-		_session_lifecycle.start_stamp(_clock.unix_ms())
+		_session_lifecycle.start_stamp(_clock.unix_ms()),
+		Envelope.SCHEMA_VERSION,
+		past_limit
 	)
 	if not tracked["ok"]:
 		_session_id = previous_id
 		_session_sequence = previous_sequence
 		_session_active = previous_active
-	else:
+		return tracked
+	_unannounced_session_id = ""
+	if not same_visit:
 		_notify_crash_session_opened()
 	return tracked
 
@@ -2483,26 +2561,60 @@ func _session_deadline(sample: Array[int] = []) -> int:
 		_session_id,
 		_session_active,
 		session_clock_sample() if sample.is_empty() else sample,
-		maxi(1, ceili(config["session_timeout_seconds"] * 1000.0))
+		_session_timeout_ms()
 	)
 
 
-func _resolve_session_boundary(replace: bool) -> Dictionary:
+func _session_timeout_ms() -> int:
+	return maxi(1, ceili(config["session_timeout_seconds"] * 1000.0))
+
+
+func _resolve_session_boundary(replace: bool, past_limit: bool = false) -> Dictionary:
 	if config["source"] != "client":
 		return _result("")
 	var deadline := _session_deadline()
 	if deadline >= 0:
-		var ended := _session_end("idle_timeout", deadline)
+		var ended := _session_end("idle_timeout", deadline, past_limit)
 		if not ended["ok"]:
 			return ended
 	if replace and _session_lifecycle.owed_start and consent_state == CONSENT_GRANTED:
-		return session_start()
+		return session_start({}, past_limit)
 	return _result("")
+
+
+## Opens or renews the session at a call whose event may go out later. False when
+## a full queue has no places for that: the call then belongs to the next session.
+func session_ready(gameplay_call: bool = false) -> bool:
+	if config["source"] != "client" or (gameplay_call and _is_paused_session()):
+		return true
+	var due := _session_deadline() >= 0 or _session_lifecycle.owed_start
+	if due and _queue.size() + 2 > QUEUE_LIMIT:
+		return false
+	return _resolve_session_boundary(true)["ok"]
+
+
+## A gameplay or tutorial call in the background belongs to the session that was
+## paused, however long that lasts. It neither ends that one nor begins another:
+## nobody is there to visit the game.
+func _is_paused_session() -> bool:
+	return _session_active and _session_lifecycle.is_backgrounded()
+
+
+func gameplay_call_ms() -> int:
+	return _session_lifecycle.gameplay_call_ms(_clock.unix_ms(), _session_timeout_ms())
+
+
+func stamp_of_call(at_ms: int) -> int:
+	return _session_lifecycle.stamp_of_call(_session_id, at_ms, _clock.unix_ms())
 
 
 func session_backgrounded(sample: Array[int] = []) -> void:
 	if config["source"] == "client":
 		var captured := session_clock_sample() if sample.is_empty() else sample
+		TutorialCore.on_background(_tutorials, captured[1])
+		if _gameplay_hooks != null:
+			_gameplay_hooks.on_background(captured[1])
+		var follows := _waiting.admit_all(self)
 		if promotions != null:
 			promotions.display.pause(captured)
 		var entering := not _session_lifecycle.is_backgrounded()
@@ -2519,21 +2631,25 @@ func session_backgrounded(sample: Array[int] = []) -> void:
 				"app.backgrounded",
 				{"active_seconds": floori(_session_lifecycle.active_ms / 1000.0)},
 				null,
-				_session_lifecycle.end_stamp(captured[0])
+				_session_lifecycle.end_stamp(captured[0]),
+				Envelope.SCHEMA_VERSION,
+				follows
 			)
 
 
 func session_resumed() -> Dictionary:
 	# The app is foreground even if queue pressure refuses the boundary.
 	# Keep that old boundary for retry, but do not pause a later replacement.
-	_session_lifecycle.foreground(false, _clock.ticks_ms())
+	var now_ticks := _clock.ticks_ms()
+	TutorialCore.on_foreground(_tutorials, now_ticks)
+	if _gameplay_hooks != null:
+		_gameplay_hooks.on_foreground(now_ticks)
+	_session_lifecycle.foreground(false, now_ticks)
 	var resolved := _resolve_session_boundary(true)
 	if resolved["ok"]:
 		_session_lifecycle.foreground()
 		if promotions != null:
-			promotions.display.resume(
-				session_clock_sample(), maxi(1, ceili(config.session_timeout_seconds * 1000))
-			)
+			promotions.display.resume(session_clock_sample(), _session_timeout_ms())
 	return resolved
 
 
@@ -2544,6 +2660,8 @@ func session_resumed() -> Dictionary:
 ## abnormal-termination report carried no "previous session id" (the
 ## documented crash<->session correlation).
 func _notify_crash_session_opened() -> void:
+	if _session_id != "":
+		_waiting.session_opened(self)
 	if promotions != null:
 		promotions.display.session_opened(_session_id)
 	if _crash != null:
@@ -2568,7 +2686,7 @@ func _notify_crash_identity_changed() -> void:
 ## Local session teardown always completes; the wire event is suppressed
 ## while non-granted (zero-wire shutdown suppression) so session state never
 ## sticks active for a consent-blocked user.
-func _session_end(reason: String, at_ms: int = -1) -> Dictionary:
+func _session_end(reason: String, at_ms: int = -1, past_limit: bool = false) -> Dictionary:
 	if consent_state != CONSENT_GRANTED:
 		_session_active = false
 		_session_lifecycle.ended()
@@ -2576,7 +2694,10 @@ func _session_end(reason: String, at_ms: int = -1) -> Dictionary:
 	var gate := _track_gate("app.session_ended", true)
 	if gate != "":
 		return _result(gate)
-	var tracked := _enqueue_event("app.session_ended", {"reason": reason}, null, at_ms)
+	past_limit = _waiting.admit_own(self) or past_limit
+	var tracked := _enqueue_event(
+		"app.session_ended", {"reason": reason}, null, at_ms, Envelope.SCHEMA_VERSION, past_limit
+	)
 	if not tracked["ok"]:
 		return tracked
 	_session_active = false
@@ -3169,6 +3290,7 @@ static func _to_count(value: Variant) -> int:
 func persist() -> Dictionary:
 	if not initialized:
 		return _result("shutdown")
+	_waiting.admit_all(self)
 	_retry_identity_persist()
 	# ⚠ THE OWED SPOOL WRITES DISCHARGE HERE TOO, ON THE CALLEE'S CONDITION AND
 	# NOT A RESTATEMENT OF IT. Where a future-epoch document's entries all failed
@@ -3187,6 +3309,11 @@ func persist() -> Dictionary:
 	# drain_persist() call it unguarded; this call differs only in reading the
 	# result.
 	var spool_writes_safe := _retry_spool_rewrite()
+	if not spool_writes_safe and _spool_rewrite_pending:
+		# No room for the whole record again. One that takes the new events may drop
+		# older ones for them, and settles the same debt.
+		_spool_undelivered()
+		spool_writes_safe = not _spool_rewrite_pending
 	var receipts_safe := _retry_consent_outbox_persist()
 	if receipts_safe:
 		_retry_identity_persist()
@@ -3237,14 +3364,16 @@ func shutdown(flushed: Dictionary = {}) -> Dictionary:
 
 ## Shared by explicit end/replacement, shutdown and disk-only quit drains.
 ## Repeated drains cannot duplicate an accepted end; refused ends stay retryable.
-func _end_active_session(reason: String, sample: Array[int] = []) -> Dictionary:
+func _end_active_session(
+	reason: String, past_limit: bool = false, sample: Array[int] = []
+) -> Dictionary:
 	if not _session_active:
 		return _result("")
 	var captured := session_clock_sample() if sample.is_empty() else sample
 	var deadline := _session_deadline(captured)
 	var label := "idle_timeout" if deadline >= 0 else reason
 	var at_ms := deadline if deadline >= 0 else _session_lifecycle.end_stamp(captured[0])
-	var ended := _session_end(label, at_ms)
+	var ended := _session_end(label, at_ms, past_limit)
 	if not ended["ok"] and ended["error"] == "queue_full":
 		ended = _session_end_to_spool(label, at_ms)
 	if ended["ok"]:
@@ -3361,6 +3490,7 @@ func pump() -> void:
 		_crash.pump()
 	if not _outbox.is_empty() and _consent_in_flight_key == "" and not _consent_send_deferred():
 		try_send_consent_outbox()
+	_waiting.pump(self)
 	_pump_publish_retries()
 	_pump_cadence_flush()
 
@@ -3475,7 +3605,7 @@ func drain_persist(reason: String = "quit", sample: Array[int] = []) -> void:
 	if not initialized or _is_superseded():
 		return
 	if reason == "quit":
-		_end_active_session("app_final", sample)
+		_end_active_session("app_final", _waiting.admit_all(self), sample)
 	var entering := reason in ["paused", "background"] and not _session_lifecycle.is_backgrounded()
 	if reason in ["paused", "background"]:
 		session_backgrounded(sample)
@@ -3498,6 +3628,8 @@ func drain_persist(reason: String = "quit", sample: Array[int] = []) -> void:
 		return
 	if capture:
 		_spool_undelivered()
+	if reason == "paused":
+		_session_lifecycle.suspended = true
 	if _crash != null and not _is_superseded():
 		if reason == "paused":
 			_crash.mark_suspended(_session_id)
@@ -3651,7 +3783,10 @@ func _ensure_batch_payload(batch: Dictionary) -> Dictionary:
 ## (acknowledged/terminally rejected whose earlier removal rewrite failed),
 ## so any successful write doubles as the deferred removal; the record also
 ## carries the current backpressure deadline.
-func _write_spool_record(events: Array, deadline_only: bool = false) -> bool:
+## Only a write that `adds` events may drop older ones for them. Every other one
+## finds its events in the file already: a disk that refuses it, for a moment or for
+## want of room, keeps the file as it is, and the write stays owed.
+func _write_spool_record(events: Array, deadline_only: bool = false, adds: bool = false) -> bool:
 	# ⚠ A HELD RECORD IS READ-ONLY FOR THE WHOLE SESSION, not just at boot.
 	# save_spool stamps the header with THIS build's epoch, so any later
 	# rewrite -- the first accepted chunk, a retry-after landing, or the
@@ -3714,13 +3849,14 @@ func _write_spool_record(events: Array, deadline_only: bool = false) -> bool:
 		config["spool_max_bytes"],
 		_spool_retry_after_ms,
 		_analytics_retry.delivery,
-		_spool_retry_after_set_at_ms
+		_spool_retry_after_set_at_ms,
+		not adds
 	)
 	if saved == null:
 		stats["spool_persist_failed"] += 1
-		if not _spool_settled.is_empty():
-			# The settled entries are still on disk: keep them marked and
-			# retry the rewrite at the next dispatch point.
+		if not adds or not _spool_settled.is_empty():
+			# What this write was to change is still on disk: settled entries, an
+			# old deadline. Keep them marked and retry at the next dispatch point.
 			_spool_rewrite_pending = true
 		return false
 	if target.size() > (saved as Array).size():
@@ -3765,7 +3901,7 @@ func _spool_envelopes(envelopes: Array, ordered_remnant: bool = false) -> bool:
 		return true
 	var reordered := _ordered_spool_remnant(envelopes) if ordered_remnant else []
 	var written := (
-		_write_spool_record(reordered)
+		_write_spool_record(reordered, false, true)
 		if not reordered.is_empty()
 		else _spool_append_or_rewrite(fresh)
 	)
@@ -3824,7 +3960,7 @@ func _ordered_spool_remnant(envelopes: Array) -> Array:
 ## Combine the durable mirror and new entries only when a rewrite is needed.
 func _spool_append_or_rewrite(fresh: Array) -> bool:
 	if _spool_deadline_differs_on_disk() or not _spool_settled.is_empty() or _spool_rewrite_pending:
-		return _write_spool_record(_spool_record + fresh)
+		return _write_spool_record(_spool_record + fresh, false, true)
 	# ⚠ THE ADMISSION IS INCREMENTAL, and that is load-bearing. Re-measuring
 	# the whole record to apply the caps costs O(backlog) per append — the
 	# cost the format just shed — and reads as a fix because the FILE stopped
@@ -3861,7 +3997,7 @@ func _spool_append_or_rewrite(fresh: Array) -> bool:
 	):
 		# Nothing was adopted, so the mirror still describes what is on disk
 		# and the rewrite starts from an honest view.
-		return _write_spool_record(_spool_record + fresh)
+		return _write_spool_record(_spool_record + fresh, false, true)
 	_spool_state = work
 	_spool_record = work["live"]
 	# ⚠ ADD FIRST, THEN ERASE. A member of THIS batch can be evicted on
