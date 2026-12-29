@@ -275,6 +275,24 @@ Script frames are already symbolic (function/file/line from
 `ScriptBacktrace`); v1 produces no minidumps and no native frames needing
 symbolication, so there is no symbol-upload step and no symbols CI lane.
 
+## Session reporting status
+
+The SDK stamps `props.crash_reporting` on the existing session-start event.
+It reports `off` when crash reporting is unconfigured or disabled, including
+when the Web host assertion is missing. Otherwise the field is omitted until
+the SDK has a result. A session never waits for the check.
+
+The check runs on a separate asynchronous connection. It sends
+`GET /api/v1/crashes/ready?app_key=…` with the configured crash bearer,
+without player identifiers or a report body. A 204 response or accepted
+upload confirms `on`. A permanent refusal of the app, address or key sets
+`failed`. A temporary error leaves the result unknown until the next launch
+or a conclusive upload. A late check cannot replace an upload result.
+
+Results expire after seven days. The app's cache contains the status, time
+and a digest that changes with the endpoint, key or app version. It contains
+no bearer or player information. The SDK never revises a queued session.
+
 ## Opting out
 
 Crash reporting runs under a **legitimate-interest posture**, separate from

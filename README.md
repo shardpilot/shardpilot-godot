@@ -1,14 +1,15 @@
 # ShardPilot Godot SDK
 
-Pure-GDScript SDK v0.11.0-alpha for consent-first analytics, remote config,
+Pure-GDScript SDK v0.11.1-alpha for consent-first analytics, remote config,
 Promotions, and crash reporting. Requires **Godot 4.5** or later. See [version.gd](addons/shardpilot/version.gd)
 for the SDK version and supported engine minors, and the [changelog](CHANGELOG.md)
 for release notes.
 
 ## Install
 
-1. Download a tagged source archive and copy `addons/shardpilot/` into
-   your project's `addons/` directory.
+1. Download the
+   [`v0.11.1-alpha` archive](https://github.com/shardpilot/shardpilot-godot/archive/refs/tags/v0.11.1-alpha.zip)
+   and copy `addons/shardpilot/` into your project's `addons/` directory.
 2. In **Project Settings → Plugins**, enable **ShardPilot**. This registers
    the `ShardPilot` autoload. Android exports also need the `INTERNET` permission.
 
@@ -58,7 +59,7 @@ func _on_analytics_declined() -> void:
     ShardPilot.set_consent(false)
 ```
 
-Run the scene and choose **Allow**. Open **Data → DebugView** and select the
+Run the scene and choose **Allow**. Open **Settings → Events → DebugView** and select the
 same app and environment. Find `quickstart.completed` and check for an accepted
 verdict.
 

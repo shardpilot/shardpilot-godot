@@ -369,6 +369,7 @@ func _init(raw_config: Variant, deps: Dictionary = {}, defer_boot: bool = false)
 	_rc_transport_dep = deps.get("rc_transport")
 	_promotion_transport = deps.get("promotion_transport")
 	_crash_transport_dep = deps.get("crash_transport")
+	_crash_overrides["crash_ready_transport"] = deps.get("crash_ready_transport", Callable())
 	for key: String in ["crash_web_runtime", "crash_release_export", "crash_call_stacks_setting"]:
 		if deps.get(key) != null:
 			_crash_overrides[key] = deps[key]
@@ -2521,6 +2522,7 @@ func session_start(props: Variant = {}, past_limit: bool = false) -> Dictionary:
 		_session_id = "session-" + _ids.uuid_v4()
 		_session_sequence = 0
 		_session_active = true
+	CrashClient.stamp_reporting(copied["value"], _crash)
 	var tracked := _enqueue_event(
 		"app.session_started",
 		copied["value"],

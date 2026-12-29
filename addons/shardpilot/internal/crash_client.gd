@@ -139,6 +139,14 @@ var _storage: Storage
 var _clock: Clock
 var _ids: Ids
 var _transport: Transport
+var _ready_transport: Transport
+var _ready_factory: Callable
+var _ready_epoch := 0
+var _ready_value := ""
+var _ready_scope := ""
+var _ready_at := 0
+var _ready_attempted := false
+var _ready_due := false
 var _scope: Dictionary
 var _diagnose_hook: Variant = null
 ## Returns the CURRENT anonymous id (the canonical crash actor the ingest
@@ -280,6 +288,8 @@ func _init(client_config: Dictionary, deps: Dictionary) -> void:
 	_launch_id = _ids.uuid_v4()
 	_crash_stamp_path = Storage.crash_stamp_path(_scope)
 	_resolve_enablement()
+	_ready_factory = deps.get("crash_ready_transport", Callable())
+	_load_readiness()
 	_sink = LoggerSink.new()
 	_sink.set_locals_enabled(config.get("crash_locals_enabled", false) == true)
 	_sink.set_collecting(enabled)
@@ -412,6 +422,10 @@ func set_enabled(value: Variant) -> Dictionary:
 	var withheld: bool = (
 		target and _web_runtime and config.get("web_crash_host_assert_enabled", false) != true
 	)
+	if enabled != (target and not withheld):
+		_ready_epoch += 1
+		_ready_attempted = false
+		_ready_due = false
 	enabled = target and not withheld
 	if enabled:
 		enabled_reason = ""
@@ -786,6 +800,9 @@ func _remove_stamp_file() -> bool:
 ## In-flight crash POSTs are abandoned — their bodies are
 ## already durable in the write-ahead sidecar and re-send next launch.
 func on_clean_shutdown() -> void:
+	_ready_transport = null
+	_ready_epoch += 1
+	_ready_due = false
 	_clear_sentinel_files()
 	_sink.set_collecting(false)
 
@@ -1135,12 +1152,96 @@ func _capture_and_send(report: Dictionary, fatal: bool) -> Dictionary:
 # ── Tier-1 sink drain (pump-driven) ─────────────────────────────────────────
 
 
+# Keep this check off the report transport. A stalled check must never delay a crash.
+func _load_readiness() -> void:
+	var url := str(config["crash_url"]).rstrip("/")
+	var key := str(config["crash_key"]).sha256_text().left(8)
+	_ready_scope = JSON.stringify([url, key, config.get("app_version")]).sha256_text()
+	var stored: Variant = _storage.read_record(_scope, "crash-ready", 1024)
+	if stored is Dictionary and stored.get("scope") == _ready_scope:
+		if (
+			stored.get("verdict") in ["on", "failed"]
+			and typeof(stored.get("at")) in [TYPE_INT, TYPE_FLOAT]
+		):
+			_ready_at = int(stored.at)
+			_ready_value = stored.verdict
+
+
+static func stamp_reporting(props: Dictionary, crashes: RefCounted) -> void:
+	var status: String = crashes._reporting_status() if crashes != null else "off"
+	if status == "":
+		props.erase("crash_reporting")
+	else:
+		props["crash_reporting"] = status
+
+
+func _reporting_status() -> String:
+	if not enabled:
+		return "off"
+	var age := _clock.unix_ms() - _ready_at
+	if _ready_value != "" and (age < 0 or age >= 7 * 86400000):
+		_ready_value = ""
+		_ready_attempted = false
+	if _ready_value == "" and not _ready_attempted:
+		_ready_due = true
+	return _ready_value
+
+
+func _pump_readiness() -> void:
+	if _ready_transport != null and _ready_transport.pending_count() > 0:
+		_ready_transport.pump()
+		return
+	if _ready_due and enabled and _ready_value == "":
+		if _ready_transport == null:
+			_ready_transport = (
+				_ready_factory.call() if _ready_factory.is_valid() else Transport.new()
+			)
+		_ready_due = false
+		_ready_attempted = true
+		var url := str(config["crash_url"]).rstrip("/") + "/api/v1/crashes/ready?app_key="
+		var request := {
+			"url": url + str(config.app_id).uri_encode(),
+			"method": "GET",
+			"headers":
+			{
+				"Authorization": "Bearer " + str(config.crash_key),
+				"X-ShardPilot-SDK": Transport.SDK_IDENTITY,
+			},
+			"timeout_seconds": float(config.get("http_timeout_seconds", 15.0)),
+			"observe_server_date": false,
+		}
+		_ready_transport.request(request, _observe_readiness.bind(_ready_epoch, true))
+
+
+func _observe_readiness(result: Dictionary, epoch: int, probe: bool) -> void:
+	if not enabled or epoch != _ready_epoch or (probe and _ready_value != ""):
+		return
+	var status := int(result.status)
+	if status == 204 or (not probe and status >= 200 and status < 300):
+		_ready_value = "on"
+	elif status in [401, 403, 404] or (probe and status == 400):
+		if not probe and result.get("error_code") == "kind_not_enabled":
+			return
+		_ready_value = "failed"
+	else:
+		return
+	_ready_due = false
+	_ready_at = _clock.unix_ms()
+	_storage.write_record(
+		_scope,
+		"crash-ready",
+		{"scope": _ready_scope, "at": _ready_at, "verdict": _ready_value},
+		false
+	)
+
+
 ## Scheduler tick: pump the crash transport, retry the owed opt-out
 ## re-persist, and drain the Logger sink's intake ring through the capture
 ## policy. No automatic resend cadence — pending reports resend at launch
 ## and on explicit resend_pending() (defold parity).
 func pump() -> void:
 	_transport.pump()
+	_pump_readiness()
 	_retry_owed_persist()
 	_drain_sink()
 
@@ -1795,13 +1896,14 @@ func _dispatch_entry(entry: Dictionary, on_settled: Callable) -> void:
 			"on_settled": on_settled
 		}
 	)
-	_transport.request(request, _on_ingest_result.bind(request, entry, on_settled))
+	_transport.request(request, _on_ingest_result.bind(request, entry, on_settled, _ready_epoch))
 
 
 func _on_ingest_result(
-	result: Dictionary, request: Dictionary, entry: Dictionary, on_settled: Callable
+	result: Dictionary, request: Dictionary, entry: Dictionary, on_settled: Callable, epoch: int
 ) -> void:
 	_forget_outstanding(request)
+	_observe_readiness(result, epoch, false)
 	var token: Variant = entry.get("token")
 	if token is String:
 		_tokens_in_flight.erase(token)

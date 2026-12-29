@@ -512,6 +512,9 @@ Set `request_compression_enabled = false` to opt out.
 
 ## Automatic session lifecycle
 
+The SDK owns the optional [crash reporting status](crash.md#session-reporting-status)
+on session starts. Continue to use the existing crash settings and opt-out.
+
 For `source: "client"`, an active session times out after 30 seconds in the
 background (`session_timeout_seconds` overrides it). Android/iOS use application
 pause and focus notifications; Web uses focus notifications. On desktop only

@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.11.1-alpha
+
+- Session starts now include `props.crash_reporting` when the SDK knows
+  whether crash reports can arrive. An asynchronous check runs separately
+  from uploads and respects the existing opt-out and Web host settings.
+  While a result is unknown the field is omitted. Confirmed results last
+  up to seven days.
+
 ## v0.11.0-alpha
 
 - Added core `screen_view()` (with automatic `previous_screen_name`),
