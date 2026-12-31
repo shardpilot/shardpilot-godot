@@ -422,7 +422,10 @@ func _observe_minimization() -> void:
 
 
 func _window_is_minimized() -> bool:
-	return is_inside_tree() and get_window().mode == Window.MODE_MINIMIZED
+	# Without a display the engine calls every window minimized, and no time would count.
+	if not is_inside_tree() or DisplayServer.get_name() == "headless":
+		return false
+	return get_window().mode == Window.MODE_MINIMIZED
 
 
 func _session_foreground(resume_crash: bool = false) -> void:

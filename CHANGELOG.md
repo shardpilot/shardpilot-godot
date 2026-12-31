@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.11.3-alpha
+
+- A game that runs without a window, such as a test run, is no longer taken for
+  a minimized one. Its levels, matches and tutorials now have their length.
+- With crash reports or Remote Config switched on, the engine no longer warns
+  about leaked objects when the game ends.
+- The README begins with one whole script: test keys and the keys of your
+  players' builds apart, the player's answer kept, and `session_start()`, which
+  the game calls itself.
+- The README shows how crash reports start and how to send them only after a yes.
+- The page for AI coding tools asks everything it needs in one message.
+
 ## v0.11.2-alpha
 
 - Crash reports use the existing installation ID with analytics consent.

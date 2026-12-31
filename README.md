@@ -1,75 +1,97 @@
 # ShardPilot Godot SDK
 
-Pure-GDScript SDK v0.11.2-alpha for consent-first analytics, remote config,
+Pure-GDScript SDK v0.11.3-alpha for consent-first analytics, remote config,
 Promotions, and crash reporting. Requires **Godot 4.5** or later. See [version.gd](addons/shardpilot/version.gd)
 for the SDK version and supported engine minors, and the [changelog](CHANGELOG.md)
 for release notes.
 
+**With an AI coding tool:** give Claude Code, Cursor or another one this link, and it does
+all of the below: [`.claude/skills/connect-a-game/SKILL.md`](.claude/skills/connect-a-game/SKILL.md).
+
 ## Install
 
 1. Download the
-   [`v0.11.2-alpha` archive](https://github.com/shardpilot/shardpilot-godot/archive/refs/tags/v0.11.2-alpha.zip)
+   [`v0.11.3-alpha` archive](https://github.com/shardpilot/shardpilot-godot/archive/refs/tags/v0.11.3-alpha.zip)
    and copy `addons/shardpilot/` into your project's `addons/` directory.
 2. In **Project Settings → Plugins**, enable **ShardPilot**. This registers
    the `ShardPilot` autoload. Android exports also need the `INTERNET` permission.
+   Without the editor, write into `project.godot` what it would write:
+
+   ```ini
+   [autoload]
+   ShardPilot="*res://addons/shardpilot/shardpilot.gd"
+
+   [editor_plugins]
+   enabled=PackedStringArray("res://addons/shardpilot/plugin.cfg")
+   ```
+
+   and run `godot --headless --path . --import` once, so that the engine knows the
+   names of the addon.
 
 ## Send your first event
 
-Use a test app and environment. In ShardPilot, register `quickstart.completed`
-with no required event properties in the app's tracking plan. Get the ingest
-URL, workspace key, app key, environment key, and publishable key from your
-workspace. If your workspace requires verified consent grants, configure
-the token provider in the [configuration guide](docs/configuration.md).
-
-Attach this script to a node in your test scene. Connect your consent UI's
-affirmative action to `_on_analytics_allowed`. Connect the decline action to
-`_on_analytics_declined`.
+Attach this script to a node of your first scene. The five values come from the setup of
+your app in ShardPilot, with a key for each environment.
 
 ```gdscript
 extends Node
 
+## Show your own question now, both answers alike, and pass the player's choice to on_answer.
+signal question_needed
+
+
 func _ready() -> void:
-    var result := ShardPilot.init({
+    # The editor and debug exports are your tests, a release export is your players.
+    var test := OS.is_debug_build()
+    var started := ShardPilot.init({
         "ingest_url": "https://YOUR-INGEST-HOST",
         "workspace_key": "YOUR-WORKSPACE-KEY",
         "app_key": "YOUR-APP-KEY",
-        "environment_key": "YOUR-ENVIRONMENT-KEY",
-        "publishable_key": "YOUR-PUBLISHABLE-KEY",
+        "environment_key": "develop" if test else "production",
+        "publishable_key": "YOUR-DEVELOP-KEY" if test else "YOUR-PRODUCTION-KEY",
         "app_version": "1.0.0",
     })
-    if not result["ok"]:
-        push_error("ShardPilot initialization failed: " + str(result["error"]))
+    if not started["ok"]:
+        push_error("ShardPilot could not start: " + str(started["error"]))
+    elif ShardPilot.get_consent_state() == "granted":
+        ShardPilot.session_start()
+    elif ShardPilot.get_consent_state() == "unknown":
+        question_needed.emit()
 
-func _on_analytics_allowed() -> void:
-    var consent := ShardPilot.set_consent(true)
-    if not consent["ok"]:
-        push_error("Could not set consent: " + str(consent["error"]))
-        return
 
-    var event := ShardPilot.track("quickstart.completed")
-    if not event["ok"]:
-        push_error("Event could not be queued: " + str(event["error"]))
-        return
-
-    var verdict := await ShardPilot.flush()
-    if not verdict["ok"] or verdict["rejected"] > 0:
-        push_warning("Check the flush result and event verdict in DebugView.")
-
-func _on_analytics_declined() -> void:
-    ShardPilot.set_consent(false)
+func on_answer(allowed: bool) -> void:
+    var answered := ShardPilot.set_consent(allowed)
+    if not answered["ok"]:
+        push_error("ShardPilot could not take the answer: " + str(answered["error"]))
+    elif allowed:
+        ShardPilot.session_start()
 ```
 
-Run the scene and choose **Allow**. Open **Settings → Events → DebugView** and select the
-same app and environment. Find `quickstart.completed` and check for an accepted
-verdict.
+Nothing is sent before a yes, and the SDK keeps the answer: a player is asked once.
+**`session_start()` is yours to call**, at every start that finds a yes and after a new
+one. It sends `app.session_started`; without it a player who only opens the game is not
+counted. A second call begins a second visit.
 
-## Connect a game with an AI coding tool
+Run the scene and say yes. Open **Settings → Events → DebugView**, choose the same app
+and environment, and look for `app.session_started`. If it is missing, print
+`await ShardPilot.flush()`, which names what was refused, and `ShardPilot.snapshot()`,
+which counts what was accepted.
 
-Point Claude Code, Cursor or another tool at
-[`.claude/skills/connect-a-game/SKILL.md`](.claude/skills/connect-a-game/SKILL.md).
-It is one page: what every game sends, with the calls, and the check that all of
-it has arrived. The archive that you install holds the addon only, so give the
-tool the link to the page.
+## Report crashes
+
+Add the crash address and its own key to `init`:
+
+```
+"crash_url": "https://YOUR-CRASH-HOST",
+"crash_key": "YOUR-CRASH-KEY",
+```
+
+From then on script errors and crashes of the engine are reported. They do not wait for
+the answer about analytics; without a yes they carry no player ID. To send them only after
+a yes, call `ShardPilot.crash.set_enabled(ShardPilot.get_consent_state() == "granted")`
+right after `init` and after every answer. For stacks in release exports turn on
+`debug/settings/gdscript/always_track_call_stacks` in the Project Settings.
+See [crash reporting](docs/crash.md).
 
 ## Attach a purchase reference
 

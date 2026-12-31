@@ -882,18 +882,16 @@ func _boot_planes() -> void:
 		var rc_transport: Transport = (
 			_rc_transport_dep if _rc_transport_dep is Transport else Transport.new()
 		)
-		_remote_config = RemoteConfig.new(
-			config,
-			{
-				"storage": _storage,
-				"clock": _clock,
-				"transport": rc_transport,
-				"identity": func() -> String: return anonymous_id,
-				"consent_granted": func() -> bool: return consent_state == CONSENT_GRANTED,
-				"host_invoke": _invoke_host,
-				"diagnose": _diagnose,
-			}
-		)
+		var rc_deps := {
+			"storage": _storage,
+			"clock": _clock,
+			"transport": rc_transport,
+			"identity": Callable(self, "get").bind("anonymous_id"),
+			"consent_granted": _has_grant,
+			"host_invoke": _invoke_host,
+			"diagnose": _diagnose,
+		}
+		_remote_config = RemoteConfig.new(config, rc_deps)
 	if config["crash_url"] != null:
 		var crash_transport: Transport = (
 			_crash_transport_dep if _crash_transport_dep is Transport else Transport.new()
@@ -906,12 +904,21 @@ func _boot_planes() -> void:
 			"transport": crash_transport,
 			"scope": _scope,
 			"diagnose": _diagnose_at_boot,
-			"identity":
-			func() -> String: return anonymous_id if consent_state == CONSENT_GRANTED else "",
+			"identity": _granted_anonymous_id,
 		}
 		crash_deps.merge(_crash_overrides)
 		_crash = CrashClient.new(config, crash_deps)
 		_crash._diagnose_hook = _diagnose
+
+
+## What the parts of this client ask it. Methods, because a function written in place
+## would hold the client that holds the part, and neither would ever be let go.
+func _has_grant() -> bool:
+	return consent_state == CONSENT_GRANTED
+
+
+func _granted_anonymous_id() -> String:
+	return anonymous_id if _has_grant() else ""
 
 
 ## ONLY an init that starts from a persisted GRANT loads the
