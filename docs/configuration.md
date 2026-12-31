@@ -145,6 +145,7 @@ Other endpoints use their own credentials.
 | `request_compression_enabled` | `true` | gzip-compress analytics batch bodies over 1 KiB (`Content-Encoding: gzip`). Sub-threshold bodies go uncompressed — gzip's 18 bytes of framing make a single-event batch bigger, not smaller. **The ingest body cap applies to the UNCOMPRESSED body**, so compression buys throughput and not headroom: `batch_size` still governs how large a body gets. See Request compression below. |
 | `spool_enabled` | `true` | Durable offline event spool. Disabling also deletes any previously persisted spool record at the next init. |
 | `consent_kind_emission_enabled` | `true` | Emit the `kind` field (`anon` / `user_verified`) on consent-receipt wire payloads (default-ON fleet-wide). The escape hatch strips `kind` from the wire only; the stored receipt always keeps it — kind drives credential selection and verified-receipt parking regardless. |
+| `device_details_enabled` | `true` | Set to `false` to omit normalized `os_name`, `os_version`, and mobile `device_model` fields from admitted `app.session_started` events. |
 | `spool_max_events` | `500` | Spool entry cap (≥ 1); oldest evicted first. |
 | `spool_max_bytes` | `262144` | Approximate spool byte budget (1024–393216). The 384 KiB ceiling is a deliberate fleet-parity file budget, not an engine constraint. |
 | `rejection_capacity` | `64` | Retained per-event rejections, oldest evicted first; positive integer or whole-number float. Non-finite, fractional, and other values fail with `invalid_rejection_capacity`. |

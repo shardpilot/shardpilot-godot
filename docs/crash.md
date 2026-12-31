@@ -187,14 +187,12 @@ abnormal-termination report**:
   A crash opt-out clears the carry with the rest of the collection state,
   and a disabled launch clears it silently — a re-enable never resurrects
   pre-disable evidence.
-- **Actor attribution.** The sentinel snapshots the anonymous id of the
-  launch it guards (refreshed if the id rotates mid-launch), and the
-  abnormal-termination report carries THAT id — never the relaunch's
-  current one, which after a host override or rotation is a different
-  subject (the report's `anonymous_id` is hashed at ingest into the
-  canonical actor key for diagnostics consent and erasure). A sentinel with
-  no usable stored snapshot produces a report with no `anonymous_id` at
-  all: attributed to no one, never guessed.
+- **Actor attribution.** The sentinel records the analytics decision and
+  refreshes it when consent or the anonymous ID changes. A granted decision
+  permits the current anonymous ID and session ID. Before a decision or
+  after denial it records no IDs. The next launch uses only this snapshot.
+  A missing decision in an older snapshot leaves both the actor and the
+  reason absent. A later grant cannot supply either field for an old crash.
 - **Optional log-tail attachment** (`crash_log_tail_enabled`, default OFF): when the
   knob is on and Godot's rotated file logging is enabled, the
   abnormal-termination report attaches a bounded tail (16 KiB) of
@@ -430,10 +428,12 @@ Report bodies conform to the public ShardPilot crash-ingest contract
   `duration_upper_bound_ms`, `confirmed_crash`.
 - `breadcrumbs` entries are `{name, message, timestamp}` (name = the
   `record_breadcrumb` category argument). Thread ids are strings.
-- The SDK's `anonymous_id` rides as the canonical crash actor and the
-  previous session id rides `session_id` — both hashed at ingest
-  server-side; they key diagnostics-consent suppression and erasure
-  correctly, and are never stored raw by the service.
+- Reports captured with analytics consent use the SDK's existing
+  `anonymous_id`. An abnormal termination can also carry the captured
+  `session_id`. Without a grant, new reports omit both fields and carry
+  `"identity_withheld":"no_analytics_consent"`. A script error uses the
+  decision when it entered the logger, even if the next pump runs later.
+  Crash collection still follows its independent opt-out.
 - Bodies are bounded at capture: context keys are capped in count and
   length (the count caps **supplied** entries — distinct keys colliding
   onto one truncated name cannot extend the walk; a `<trimmed>` key

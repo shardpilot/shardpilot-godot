@@ -110,6 +110,7 @@ const _CONFIG_KEYS: Array[String] = [
 	"flush_interval_seconds",
 	"session_timeout_seconds",
 	"consent_kind_emission_enabled",
+	"device_details_enabled",
 	"request_compression_enabled",
 	"quit_flush_enabled",
 	"focus_persist_enabled",
@@ -132,6 +133,7 @@ const _BOOL_KEYS: Array[String] = [
 	"crash_log_tail_enabled",
 	"crash_locals_enabled",
 	"consent_kind_emission_enabled",
+	"device_details_enabled",
 	"request_compression_enabled",
 ]
 const _OPTIONAL_STRING_KEYS: Array[String] = [
@@ -349,6 +351,8 @@ var _waiting := WaitingWork.new()
 ## second one.
 var _unannounced_session_id := ""
 var _gameplay_hooks: Variant = null
+var _device_details_provider: Callable = Callable()
+var _device_details_cache: Dictionary = {}
 
 
 func _init(raw_config: Variant, deps: Dictionary = {}, defer_boot: bool = false) -> void:
@@ -369,6 +373,8 @@ func _init(raw_config: Variant, deps: Dictionary = {}, defer_boot: bool = false)
 	_rc_transport_dep = deps.get("rc_transport")
 	_promotion_transport = deps.get("promotion_transport")
 	_crash_transport_dep = deps.get("crash_transport")
+	if deps.get("device_details_provider") is Callable:
+		_device_details_provider = deps["device_details_provider"]
 	_crash_overrides["crash_ready_transport"] = deps.get("crash_ready_transport", Callable())
 	for key: String in ["crash_web_runtime", "crash_release_export", "crash_call_stacks_setting"]:
 		if deps.get(key) != null:
@@ -550,6 +556,7 @@ func _normalize_values(source: Dictionary) -> String:
 		# the WIRE payload only — the stored receipt always keeps it (it
 		# drives credential selection and parking).
 		"consent_kind_emission_enabled": source.get("consent_kind_emission_enabled", true),
+		"device_details_enabled": source.get("device_details_enabled", true),
 		# Analytics batch bodies over Compression.MINIMUM_BYTES go out
 		# gzip-compressed. Default ON: a batch body is the same envelope keys
 		# repeated per event and compresses hard, the ingest body cap still
@@ -899,7 +906,8 @@ func _boot_planes() -> void:
 			"transport": crash_transport,
 			"scope": _scope,
 			"diagnose": _diagnose_at_boot,
-			"identity": func() -> String: return anonymous_id,
+			"identity":
+			func() -> String: return anonymous_id if consent_state == CONSENT_GRANTED else "",
 		}
 		crash_deps.merge(_crash_overrides)
 		_crash = CrashClient.new(config, crash_deps)
@@ -1614,6 +1622,7 @@ func set_consent(decision: Variant, notice: Variant = null) -> Dictionary:
 		_waiting.flush_starts(self)
 		_waiting.drop_starts(self)
 	consent_state = next_state
+	_notify_crash_identity_changed()
 	_consent_notice = copied_notice if copied_notice != null else {}
 	# A new decision ends any unread-storage imposition and opens a re-key epoch.
 	# Persist the epoch without its subject seed until the receipt stands durably:
@@ -2394,7 +2403,9 @@ func _enqueue_event(
 		opened_lazy_session = true
 	var stamp := _clock.unix_ms() if at_ms < 0 else at_ms
 	var event := _new_event(event_name, props, context_value, stamp, schema_version)
-	var refusal := Envelope.admission_error(config, event)
+	var refusal := Envelope.admit_with_device_details(
+		config, event, _device_details_cache, _device_details_provider
+	)
 	if refusal == "" and _queue.size() >= QUEUE_LIMIT and not past_limit:
 		refusal = "queue_full"
 	if refusal != "":

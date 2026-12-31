@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.11.2-alpha
+
+- Crash reports use the existing installation ID with analytics consent.
+  Before a choice or after denial, the report explains why identity was
+  omitted. A later launch cannot supply a new identity for an old report.
+- Crash reports use the system version only. Session starts can include
+  normalized device details when permitted.
+
 ## v0.11.1-alpha
 
 - Session starts now include `props.crash_reporting` when the SDK knows

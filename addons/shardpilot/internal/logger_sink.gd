@@ -44,6 +44,7 @@ const SELF_ORIGIN_PREFIX := "[shardpilot]"
 var _mutex := Mutex.new()
 var _entries: Array = []
 var _collecting := false
+var _actor := ""
 var _locals_enabled := false
 ## Threads currently inside _log_error — the same-thread re-entry guard.
 var _active_threads: Dictionary = {}
@@ -58,6 +59,12 @@ var _capture_errors := 0
 
 ## Collection gate: the crash plane's enablement flips this (the opt-out
 ## gates COLLECTION — a disabled plane must retain nothing).
+func set_actor(actor: String) -> void:
+	_mutex.lock()
+	_actor = actor
+	_mutex.unlock()
+
+
 func set_collecting(on: bool) -> void:
 	_mutex.lock()
 	_collecting = on
@@ -132,10 +139,12 @@ func _log_error(
 		return
 	_active_threads[thread_id] = true
 	var with_locals := _locals_enabled
+	var actor := _actor
 	_mutex.unlock()
 	# Serialize OUTSIDE the lock (lock-light): the arguments are this
 	# callback's own data, and extraction calls no logging.
 	var entry := {
+		"actor": actor,
 		"function": function.left(MAX_TEXT_CHARS),
 		"file": file.left(MAX_TEXT_CHARS),
 		"line": line,

@@ -291,6 +291,7 @@ func _init(client_config: Dictionary, deps: Dictionary) -> void:
 	_ready_factory = deps.get("crash_ready_transport", Callable())
 	_load_readiness()
 	_sink = LoggerSink.new()
+	_sink.set_actor(_anonymous_id())
 	_sink.set_locals_enabled(config.get("crash_locals_enabled", false) == true)
 	_sink.set_collecting(enabled)
 	if enabled:
@@ -662,6 +663,7 @@ func _arm_sentinel(session_id: String = "") -> void:
 
 
 func _new_sentinel(session_id: String) -> Dictionary:
+	var actor := _anonymous_id()
 	return {
 		"launch_id": _launch_id,
 		"session_id": session_id,
@@ -674,7 +676,8 @@ func _new_sentinel(session_id: String) -> Dictionary:
 		# override/rotation) mis-keys both. Tier-1 bodies already embed their
 		# capture-time actor (encode-once, byte-identical resend); this makes
 		# Tier 2's capture record consistent. Refreshed on rotation.
-		"anonymous_id": _anonymous_id(),
+		"anonymous_id": actor,
+		"analytics_granted": actor != "",
 		"started_at_ms": _clock.unix_ms(),
 		"started_at": _clock.iso_utc(),
 		"suspended": _sentinel_suspended,
@@ -692,6 +695,8 @@ func _sync_sentinel() -> void:
 		if _sentinel_clear_owed:
 			_clear_sentinel_files()
 		return
+	if not _sentinel_desired["analytics_granted"]:
+		_sentinel_desired["session_id"] = ""
 	if not enabled or _sentinel_desired == _sentinel_record:
 		return
 	if _storage.write_record(_scope, Storage.RECORD_SENTINEL, _sentinel_desired, true):
@@ -727,12 +732,14 @@ func on_session_opened(session_id: String) -> void:
 ## armed sentinel's actor snapshot follows durably — a crash from here on
 ## belongs to the CURRENT actor. Same stamping shape as the session id.
 func on_identity_changed() -> void:
+	var anon := _anonymous_id()
+	_sink.set_actor(anon)
 	if not enabled or _sentinel_desired == null:
 		return
-	var anon := _anonymous_id()
 	if str(_sentinel_desired.get("anonymous_id", "")) == anon:
 		return
 	_sentinel_desired["anonymous_id"] = anon
+	_sentinel_desired["analytics_granted"] = anon != ""
 	_sync_sentinel()
 
 
@@ -892,6 +899,7 @@ func _fresh_evidence(previous: Variant, stamped: bool) -> Dictionary:
 		"launch_id": str(record.get("launch_id", "")),
 		"session_id": str(record.get("session_id", "")),
 		"anonymous_id": _stored_sentinel_actor(record),
+		"analytics_granted": record.get("analytics_granted"),
 		"started_at": str(record.get("started_at", "")),
 		"started_at_ms":
 		(
@@ -935,6 +943,7 @@ func _load_carry() -> Array:
 					"launch_id": str(dict.get("launch_id", "")),
 					"session_id": str(dict.get("session_id", "")),
 					"anonymous_id": _stored_sentinel_actor(dict),
+					"analytics_granted": dict.get("analytics_granted"),
 					"started_at": str(dict.get("started_at", "")),
 					"started_at_ms":
 					(
@@ -1279,7 +1288,7 @@ func _drain_sink() -> void:
 ## rides metadata.kind (the stored string map) and fingerprint_components
 ## only. The runtime identity ("godot" + engine version + SDK version) rides
 ## the context map.
-func _base_report(kind: String) -> Dictionary:
+func _base_report(kind: String, actor: Variant) -> Dictionary:
 	# Config-derived strings clamp to the crash plane's per-value budget at
 	# report build: _fit_report_to_cap never sheds the
 	# app/platform fields, so an unbounded config value (a host bug — e.g. a
@@ -1292,12 +1301,17 @@ func _base_report(kind: String) -> Dictionary:
 		app["version"] = (config["app_version"] as String).left(MAX_TEXT_CHARS)
 	if config.get("app_build") is String and config["app_build"] != "":
 		app["build_id"] = (config["app_build"] as String).left(MAX_TEXT_CHARS)
+	var os_name := OS.get_name()
+	var os_info := {"name": os_name}
+	var os_version := _normalize_os_version(os_name, OS.get_version(), OS.get_version_alias())
+	if os_version != "":
+		os_info["version"] = os_version
 	var report := {
 		"crash_id": _ids.uuid_v7(),
 		"occurred_at": _clock.iso_utc(),
 		"app": app,
 		"platform": (config["platform"] as String).left(MAX_TEXT_CHARS),
-		"os": {"name": OS.get_name(), "version": OS.get_version()},
+		"os": os_info,
 		"context":
 		{
 			"runtime": "godot",
@@ -1308,9 +1322,11 @@ func _base_report(kind: String) -> Dictionary:
 	}
 	# The canonical crash actor: hashed at ingest (never stored raw), keys
 	# diagnostics consent + erasure server-side.
-	var anon := _anonymous_id()
-	if anon != "":
-		report["anonymous_id"] = anon
+	if actor is String:
+		if actor == "":
+			report["identity_withheld"] = "no_analytics_consent"
+		else:
+			report["anonymous_id"] = actor
 	return report
 
 
@@ -1319,6 +1335,32 @@ func _anonymous_id() -> String:
 		var value: Variant = (_identity as Callable).call()
 		if value is String:
 			return value
+	return ""
+
+
+static func _normalize_os_version(os_name: String, raw: String, alias: String = "") -> String:
+	var candidates: Array[String] = []
+	var pattern := ""
+	if os_name == "Android":
+		candidates = [alias]
+		pattern = "^(?:Android(?:\\s+OS)?\\s+)?(\\d+(?:\\.\\d+){0,2})(?:$|[\\s/(,;])"
+	elif os_name == "iOS" or os_name == "macOS":
+		candidates = [raw, alias]
+		pattern = "^(?:(?:iOS|iPadOS|Mac OS X|macOS)\\s+)?(\\d+(?:\\.\\d+){0,2})(?:$|[\\s/(,;])"
+	elif os_name == "Windows":
+		candidates = [alias, raw]
+		pattern = "^(?:Windows\\s+)?(\\d+(?:\\.\\d+){0,1})(?:$|[\\s/(,;])"
+	else:
+		return ""
+	var rx := RegEx.new()
+	rx.compile(pattern)
+	for value: String in candidates:
+		var src := value.strip_edges()
+		if src == "":
+			continue
+		var m := rx.search(src)
+		if m != null:
+			return m.get_string(1)
 	return ""
 
 
@@ -1342,7 +1384,7 @@ static func _error_type_label(error_type: int) -> String:
 ## honestly (release exports without always_track_call_stacks send degraded
 ## reports, never fabricated ones). Thread ids are contract strings.
 func _build_sink_report(entry: Dictionary) -> Dictionary:
-	var report := _base_report(KIND_SCRIPT_ERROR)
+	var report := _base_report(KIND_SCRIPT_ERROR, entry.get("actor"))
 	var label := _error_type_label(int(entry["error_type"]))
 	var reason := str(entry["code"])
 	if str(entry["rationale"]) != "":
@@ -1410,7 +1452,7 @@ func _build_sink_report(entry: Dictionary) -> Dictionary:
 ## rejected over a weird value (a fatal report must never be dropped over
 ## its metadata).
 func _build_host_report(error_data: Dictionary, _fatal: bool) -> Dictionary:
-	var report := _base_report(KIND_SCRIPT_ERROR)
+	var report := _base_report(KIND_SCRIPT_ERROR, _anonymous_id())
 	var type_label := "error"
 	if error_data.get("type") is String and error_data["type"] != "":
 		type_label = (error_data["type"] as String).left(128)
@@ -1432,7 +1474,14 @@ func _build_host_report(error_data: Dictionary, _fatal: bool) -> Dictionary:
 
 
 func _build_abnormal_report(previous: Dictionary) -> Dictionary:
-	var report := _base_report(KIND_ABNORMAL_TERMINATION)
+	# Only a decision saved by the previous process can classify this report.
+	var decision: Variant = previous.get("analytics_granted")
+	var actor: Variant = null
+	if is_same(decision, false):
+		actor = ""
+	elif is_same(decision, true) and _stored_sentinel_actor(previous) != "":
+		actor = _stored_sentinel_actor(previous)
+	var report := _base_report(KIND_ABNORMAL_TERMINATION, actor)
 	if str(previous.get("crash_id", "")) != "":
 		# The stable id minted when the evidence was consumed —
 		# every rebuild across launches carries the SAME crash_id, the key
@@ -1441,18 +1490,6 @@ func _build_abnormal_report(previous: Dictionary) -> Dictionary:
 		# de-duplicate a report that was delivered but not observed as
 		# acknowledged").
 		report["crash_id"] = previous["crash_id"]
-	# Attribution: the canonical actor is the CRASHED
-	# launch's sentinel snapshot, never this launch's current id — after a
-	# host override/rotation between launches the current id is a different
-	# subject, and diagnostics consent + erasure key on the hashed actor. No
-	# stored evidence -> no actor field at all (anonymous_id is optional in
-	# the crash-ingest contract): the Tier-2 rule — marker-based, never
-	# fabricated — applied to identity.
-	var stored_actor := str(previous.get("anonymous_id", ""))
-	if stored_actor != "":
-		report["anonymous_id"] = stored_actor
-	else:
-		report.erase("anonymous_id")
 	report["exception"] = {
 		"type": KIND_ABNORMAL_TERMINATION,
 		"reason": "previous session terminated abnormally (surviving session sentinel)",
@@ -1479,7 +1516,7 @@ func _build_abnormal_report(previous: Dictionary) -> Dictionary:
 			true
 		)
 	)
-	if str(previous.get("session_id", "")) != "":
+	if report.has("anonymous_id") and str(previous.get("session_id", "")) != "":
 		report["session_id"] = previous["session_id"]
 	report["fingerprint_components"] = [KIND_ABNORMAL_TERMINATION, str(config["platform"])]
 	# Deliberately NO breadcrumbs: the current ring belongs to THIS session;

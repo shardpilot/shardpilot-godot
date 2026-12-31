@@ -16,6 +16,8 @@ extends RefCounted
 ## events:batch contract types it `object`, so a null there is an
 ## envelope-structural violation.
 
+const CrashClient := preload("res://addons/shardpilot/internal/crash_client.gd")
+
 ## Default per-event tracking-plan version, used when track() selects none.
 ## Distinct from a request-level schema revision; the SDK sends no such
 ## declaration.
@@ -139,8 +141,95 @@ static func build(config: Dictionary, event: Dictionary, iso_now: String) -> Dic
 	_put_if_set(envelope, "platform", normalize_platform(config.get("platform")))
 	_put_if_set(envelope, "app_version", config.get("app_version"))
 	_put_if_set(envelope, "app_build", config.get("app_build"))
+	_put_if_set(envelope, "os_name", event.get("os_name"))
+	_put_if_set(envelope, "os_version", event.get("os_version"))
+	_put_if_set(envelope, "device_model", event.get("device_model"))
 	_put_if_set(envelope, "context", event.get("context"))
 	return envelope
+
+
+static func normalize_device_model(os_name: String, raw_model: String) -> String:
+	if os_name != "android" and os_name != "ios":
+		return ""
+	var trimmed := raw_model.strip_edges()
+	var lower := trimmed.to_lower()
+	if trimmed == "" or lower == "unknown" or lower == "genericdevice":
+		return ""
+	var bytes := trimmed.to_utf8_buffer()
+	for b: int in bytes:
+		if b < 0x20 or b == 0x7F:
+			return ""
+	if bytes.size() <= 64:
+		return trimmed
+	var cut := 64
+	while cut > 0 and bytes[cut] >= 0x80 and bytes[cut] < 0xC0:
+		cut -= 1
+	return bytes.slice(0, cut).get_string_from_utf8().strip_edges()
+
+
+static func normalize_device_details(
+	raw_os_name: String, raw_version: String, raw_alias: String, raw_model: String
+) -> Dictionary:
+	var os_name := normalize_platform(raw_os_name)
+	if os_name not in ["android", "ios", "windows", "macos", "linux", "web"]:
+		return {}
+	var version_os := ""
+	if os_name == "android":
+		version_os = "Android"
+	elif os_name == "ios":
+		version_os = "iOS"
+	elif os_name == "macos":
+		version_os = "macOS"
+	elif os_name == "windows":
+		version_os = "Windows"
+	var out := {"os_name": os_name}
+	if version_os != "":
+		var ver := CrashClient._normalize_os_version(version_os, raw_version, raw_alias)
+		if ver != "":
+			out["os_version"] = ver
+	var model := normalize_device_model(os_name, raw_model)
+	if model != "":
+		out["device_model"] = model
+	return out
+
+
+static func capture_device_details(cache: Dictionary, provider: Callable) -> Dictionary:
+	if not cache.get("loaded", false):
+		cache["loaded"] = true
+		if provider.is_valid():
+			var raw: Variant = provider.call()
+			if raw is Dictionary:
+				cache["value"] = normalize_device_details(
+					str(raw.get("os_name", "")),
+					str(raw.get("version", "")),
+					str(raw.get("version_alias", "")),
+					str(raw.get("model", ""))
+				)
+		else:
+			cache["value"] = normalize_device_details(
+				OS.get_name(), OS.get_version(), OS.get_version_alias(), OS.get_model_name()
+			)
+	return cache.get("value", {})
+
+
+static func admit_with_device_details(
+	config: Dictionary, event: Dictionary, cache: Dictionary, provider: Callable
+) -> String:
+	var stamped := false
+	if event.get("event_name") == "app.session_started" and config.get("device_details_enabled"):
+		var details := capture_device_details(cache, provider)
+		for key: String in ["os_name", "os_version", "device_model"]:
+			var val: String = details.get(key, "")
+			if val != "":
+				event[key] = val
+				stamped = true
+	var refusal := admission_error(config, event)
+	if refusal == "event_too_large" and stamped:
+		event.erase("os_name")
+		event.erase("os_version")
+		event.erase("device_model")
+		refusal = admission_error(config, event)
+	return refusal
 
 
 static func _put_if_set(envelope: Dictionary, key: String, value: Variant) -> void:
