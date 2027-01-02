@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.12.0-alpha
+
+- Promotions lineups now pass over unknown JSON members at every level instead
+  of rejecting the whole lineup, and validate optional entry `demo.url` links.
+- Added playable demo support for Promotions: `ShardPilot.has_promotion_demo`
+  and `ShardPilot.open_promotion_demo`, plus a **Play** button on
+  `ShardPilotPromotionShelf` when online and within the lineup freshness
+  window.
+- Updated `.claude/skills/connect-a-game/SKILL.md`, clarified crash-report
+  identity rules in `docs/privacy.md`, and documented headless `project.godot`
+  setup in `README.md`.
+
 ## v0.11.3-alpha
 
 - A game that runs without a window, such as a test run, is no longer taken for

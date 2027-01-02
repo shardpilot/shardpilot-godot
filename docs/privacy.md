@@ -258,10 +258,11 @@ opt-out always wins over the assertion. A disabled client still prunes
 expired pending reports so an opted-out install keeps no crash bodies past
 the ~7-day window. Full posture and boundaries: [crash.md](crash.md).
 
-Crash report bodies carry the SDK `anonymous_id` as the crash actor and the
+Crash reports captured with a granted analytics consent carry the SDK
+`anonymous_id` as the crash actor, and an abnormal termination also the
 session id of the affected session — both hashed at ingest server-side,
 never stored raw by the service; they key diagnostics-consent suppression
-and erasure. Report content is bounded at capture (capped key counts,
+and erasure. Without a grant a report carries neither. Report content is bounded at capture (capped key counts,
 truncated text); the host controls what its own error strings contain.
 
 ## Remote config

@@ -157,6 +157,7 @@ func _candidates(
 					"promotion_key": entry.promotion_key,
 					"promoted_game_key": entry.promoted_game_key,
 					"store_id": entry.store_id,
+					"demo_url": str(entry.demo.url) if entry.has("demo") else "",
 					"title": text.title,
 					"line": text.line,
 					"window": entry.window,
@@ -326,6 +327,47 @@ func action(card: Variant, context: Variant, name: String, require_current := fa
 		_handles.erase(card.get_instance_id())
 	owner.record_promotion_event(name, properties(state.row), now)
 	return true
+
+
+func is_demo_fresh(context: Variant) -> bool:
+	var lineup: Variant = _lineup.get_ref()
+	return (
+		lineup != null
+		and lineup._alive()
+		and context is Dictionary
+		and context.get("presentation_allowed") == true
+		and context.get("offline") != true
+		and lineup._fresh()
+	)
+
+
+static func _demo_url_for_row(row: Dictionary) -> String:
+	if row.is_empty() or str(row.get("demo_url", "")) == "":
+		return ""
+	var id: String = row.store_id
+	var pattern := "^[0-9]+$" if row.store == "app_store" else "^[A-Za-z0-9._]+$"
+	if not RegEx.create_from_string(pattern).search(id):
+		return ""
+	return row.demo_url + "#" + row.store + ":" + id
+
+
+func row_has_demo(row: Dictionary) -> bool:
+	return _demo_url_for_row(row) != ""
+
+
+func has_demo(card: Variant, context: Variant) -> bool:
+	return _demo_target(card, context, false) != ""
+
+
+func demo_for_play(card: Variant, context: Variant) -> String:
+	return _demo_target(card, context, true)
+
+
+func _demo_target(card: Variant, context: Variant, require_shown: bool) -> String:
+	var state := _state(card)
+	if state.is_empty() or (require_shown and not state.shown) or not is_demo_fresh(context):
+		return ""
+	return _demo_url_for_row(current_row(card, context, false))
 
 
 func listing_for_click(card: Variant, context: Variant) -> String:

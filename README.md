@@ -1,6 +1,6 @@
 # ShardPilot Godot SDK
 
-Pure-GDScript SDK v0.11.3-alpha for consent-first analytics, remote config,
+Pure-GDScript SDK v0.12.0-alpha for consent-first analytics, remote config,
 Promotions, and crash reporting. Requires **Godot 4.5** or later. See [version.gd](addons/shardpilot/version.gd)
 for the SDK version and supported engine minors, and the [changelog](CHANGELOG.md)
 for release notes.
@@ -11,7 +11,7 @@ all of the below: [`.claude/skills/connect-a-game/SKILL.md`](.claude/skills/conn
 ## Install
 
 1. Download the
-   [`v0.11.3-alpha` archive](https://github.com/shardpilot/shardpilot-godot/archive/refs/tags/v0.11.3-alpha.zip)
+   [`v0.12.0-alpha` archive](https://github.com/shardpilot/shardpilot-godot/archive/refs/tags/v0.12.0-alpha.zip)
    and copy `addons/shardpilot/` into your project's `addons/` directory.
 2. In **Project Settings → Plugins**, enable **ShardPilot**. This registers
    the `ShardPilot` autoload. Android exports also need the `INTERNET` permission.

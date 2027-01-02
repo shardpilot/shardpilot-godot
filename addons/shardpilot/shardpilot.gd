@@ -591,6 +591,18 @@ func open_promotion_store(card: Variant, context: Variant) -> bool:
 	return owner != null and _client == owner and url != "" and OS.shell_open(url) == OK
 
 
+func has_promotion_demo(card: Variant, context: Variant) -> bool:
+	return _promotion_call(func(d: Variant) -> bool: return d.has_demo(card, context), false)
+
+
+func open_promotion_demo(card: Variant, context: Variant) -> bool:
+	var owner := _client
+	var url: String = _promotion_call(
+		func(d: Variant) -> String: return d.demo_for_play(card, context), ""
+	)
+	return owner != null and _client == owner and url != "" and OS.shell_open(url) == OK
+
+
 ## Add a More Games shelf to a visible host control. Dismiss the returned shelf to close it.
 func show_more_games_shelf(
 	store: Variant, placement: Variant, context: Variant, parent: Variant, max_cards: Variant = 6
@@ -628,10 +640,19 @@ func _shelf_card(card: ShardPilotPromotion, context: Dictionary) -> Dictionary:
 			if row.get("kind") != "shelf":
 				return {}
 			return {
-				"title": row.title, "line": row.line, "path": row.path, "file": row.file.duplicate()
+				"title": row.title,
+				"line": row.line,
+				"path": row.path,
+				"file": row.file.duplicate(),
+				"has_demo": d.row_has_demo(row),
+				"demo_fresh": d.is_demo_fresh(context)
 			},
 		{}
 	)
+
+
+func _shelf_demo_fresh(context: Dictionary) -> bool:
+	return _promotion_call(func(d: Variant) -> bool: return d.is_demo_fresh(context), false)
 
 
 func _shelf_current(cards: Array, context: Dictionary) -> Array:

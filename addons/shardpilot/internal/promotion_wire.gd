@@ -31,6 +31,9 @@ static var _timestamp := RegEx.create_from_string(
 	"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}$"
 )
 static var _bearer := RegEx.create_from_string("^sp_[!-~]+$")
+static var _demo_code := RegEx.create_from_string(
+	"^[23456789abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ]{16}$"
+)
 static var _country_list := COUNTRIES.split(" ")
 
 
@@ -113,8 +116,19 @@ static func request_url(config: Dictionary) -> String:
 
 
 static func _shape(value: Variant, keys: String) -> bool:
-	var fields := keys.split(" ")
-	return value is Dictionary and value.size() == fields.size() and value.has_all(fields)
+	return value is Dictionary and value.has_all(keys.split(" "))
+
+
+static func _demo(value: Variant) -> bool:
+	if not _shape(value, "url") or not value.url is String:
+		return false
+	var url: String = value.url
+	if url.length() > 128 or not url.begins_with("https://"):
+		return false
+	var slash := url.find("/", 8)
+	if slash <= 8:
+		return false
+	return valid_base(url.substr(0, slash + 1)) and _matches(_demo_code, url.substr(slash + 1))
 
 
 static func _number(value: Variant, lo: int, hi: int, nullable := false) -> bool:
@@ -237,6 +251,8 @@ static func _entry(e: Variant) -> bool:
 	):
 		return false
 	if not _window(e.window) or not _number(e.minimum_age, 0, 18) or not _lang(e.default_language):
+		return false
+	if e.has("demo") and not _demo(e.demo):
 		return false
 	var caps: Variant = e.caps
 	if (

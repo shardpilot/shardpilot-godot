@@ -97,11 +97,24 @@ func populate(sdk: Node, store: String, placement: String, context: Dictionary, 
 		button.expand_icon = true
 		button.custom_minimum_size.y = 64
 		button.pressed.connect(_clicked.bind(handle))
-		add_child(button)
+		var row_node: Control = button
+		var play: Button = null
+		if bool(data.get("has_demo", false)):
+			var box := HBoxContainer.new()
+			button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+			box.add_child(button)
+			play = Button.new()
+			play.text = "Play"
+			play.custom_minimum_size.y = 64
+			play.visible = bool(data.get("demo_fresh", false))
+			play.pressed.connect(_played.bind(handle))
+			box.add_child(play)
+			row_node = box
+		add_child(row_node)
 		if is_visible_in_tree() and sdk.report_promotion_shown(handle, context):
-			_visible_cards.append({"node": button, "card": handle})
+			_visible_cards.append({"node": row_node, "card": handle, "play": play})
 		else:
-			button.queue_free()
+			row_node.queue_free()
 	return not _visible_cards.is_empty()
 
 
@@ -109,6 +122,12 @@ func _clicked(card: ShardPilotPromotion) -> void:
 	var sdk: Variant = _sdk.get_ref()
 	if sdk != null and not _dismissed and is_visible_in_tree():
 		sdk.open_promotion_store(card, _context)
+
+
+func _played(card: ShardPilotPromotion) -> void:
+	var sdk: Variant = _sdk.get_ref()
+	if sdk != null and not _dismissed and is_visible_in_tree():
+		sdk.open_promotion_demo(card, _context)
 
 
 func update_context(context: Variant) -> bool:
@@ -146,12 +165,15 @@ func _refresh_visible() -> void:
 		return
 	var cards := _visible_cards.map(func(item: Dictionary) -> Variant: return item.card)
 	var current: Array = sdk._shelf_current(cards, _context)
+	var demo_fresh: bool = sdk._shelf_demo_fresh(_context)
 	for i in range(_visible_cards.size() - 1, -1, -1):
 		var item: Dictionary = _visible_cards[i]
 		if item.card not in current:
 			sdk.report_promotion_closed(item.card)
 			item.node.queue_free()
 			_visible_cards.remove_at(i)
+		elif item.play != null:
+			item.play.visible = demo_fresh
 	if _visible_cards.is_empty():
 		dismiss()
 
