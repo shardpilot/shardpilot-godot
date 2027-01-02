@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.12.1-alpha
+
+- Keep an open `ShardPilotPromotionShelf` on screen for up to one minute past
+  the 5-minute lineup freshness window while revalidation is in flight, so a
+  `304 Not Modified` renewal keeps the shelf open without counting a second
+  impression. An `off`, empty, or changed lineup without the card removes the
+  shelf immediately, and no answer after that extra minute dismisses it.
+- On shelf cards with a playable demo, show **Play** as the first filled button
+  beside **Open**, and tapping the card opens the demo while online and fresh
+  (falling back to the store link when offline).
+
 ## v0.12.0-alpha
 
 - Promotions lineups now pass over unknown JSON members at every level instead

@@ -10,6 +10,8 @@ const Clock := preload("res://addons/shardpilot/internal/clock.gd")
 const Display := preload("res://addons/shardpilot/internal/promotion_display.gd")
 const Counters := preload("res://addons/shardpilot/internal/promotion_counters.gd")
 const RECORD := "promotion-lineup"
+const FRESH_MS := 300000
+const SHELF_GRACE_MS := 60000
 
 var display: Display
 var _host: WeakRef
@@ -125,7 +127,16 @@ func _usable() -> bool:
 func _fresh() -> bool:
 	return (
 		_usable()
-		and _clock.unix_ms() - _fetched < 300000
+		and _clock.unix_ms() - _fetched < FRESH_MS
+		and (_document.resume_at == null or _clock.server_iso_utc() < str(_document.resume_at))
+	)
+
+
+func _shelf_fresh() -> bool:
+	return (
+		_usable()
+		and _document.delivery == "ready"
+		and _clock.unix_ms() - _fetched < FRESH_MS + SHELF_GRACE_MS
 		and (_document.resume_at == null or _clock.server_iso_utc() < str(_document.resume_at))
 	)
 

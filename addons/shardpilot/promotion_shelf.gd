@@ -77,6 +77,42 @@ static func _icon(data: Dictionary) -> Texture2D:
 	return ImageTexture.create_from_image(image)
 
 
+static func _play_style(color: Color) -> StyleBoxFlat:
+	var style := StyleBoxFlat.new()
+	style.bg_color = color
+	style.set_corner_radius_all(4)
+	style.content_margin_left = 12.0
+	style.content_margin_right = 12.0
+	return style
+
+
+func _build_demo_row(button: Button, handle: ShardPilotPromotion, demo_fresh: bool) -> Dictionary:
+	button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	button.pressed.connect(_card_pressed.bind(handle))
+	var box := HBoxContainer.new()
+	box.add_child(button)
+	var play := Button.new()
+	play.text = "Play"
+	play.custom_minimum_size.y = 64
+	play.add_theme_stylebox_override("normal", _play_style(Color(0.16, 0.45, 0.88)))
+	play.add_theme_stylebox_override("hover", _play_style(Color(0.22, 0.52, 0.94)))
+	play.add_theme_stylebox_override("pressed", _play_style(Color(0.12, 0.38, 0.78)))
+	play.add_theme_color_override("font_color", Color.WHITE)
+	play.add_theme_color_override("font_hover_color", Color.WHITE)
+	play.add_theme_color_override("font_pressed_color", Color.WHITE)
+	play.visible = demo_fresh
+	play.pressed.connect(_played.bind(handle))
+	box.add_child(play)
+	var open_btn := Button.new()
+	open_btn.text = "Open"
+	open_btn.flat = true
+	open_btn.custom_minimum_size.y = 64
+	open_btn.visible = demo_fresh
+	open_btn.pressed.connect(_clicked.bind(handle))
+	box.add_child(open_btn)
+	return {"node": box, "card": handle, "play": play, "open": open_btn}
+
+
 func populate(sdk: Node, store: String, placement: String, context: Dictionary, limit: int) -> bool:
 	_sdk = weakref(sdk)
 	_context = context.duplicate()
@@ -96,26 +132,28 @@ func populate(sdk: Node, store: String, placement: String, context: Dictionary, 
 		button.icon = icon
 		button.expand_icon = true
 		button.custom_minimum_size.y = 64
-		button.pressed.connect(_clicked.bind(handle))
-		var row_node: Control = button
-		var play: Button = null
+		var entry: Dictionary
 		if bool(data.get("has_demo", false)):
-			var box := HBoxContainer.new()
-			button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-			box.add_child(button)
-			play = Button.new()
-			play.text = "Play"
-			play.custom_minimum_size.y = 64
-			play.visible = bool(data.get("demo_fresh", false))
-			play.pressed.connect(_played.bind(handle))
-			box.add_child(play)
-			row_node = box
-		add_child(row_node)
-		if is_visible_in_tree() and sdk.report_promotion_shown(handle, context):
-			_visible_cards.append({"node": row_node, "card": handle, "play": play})
+			entry = _build_demo_row(button, handle, bool(data.get("demo_fresh", false)))
 		else:
-			row_node.queue_free()
+			button.pressed.connect(_clicked.bind(handle))
+			entry = {"node": button, "card": handle, "play": null, "open": null}
+		add_child(entry.node)
+		if is_visible_in_tree() and sdk.report_promotion_shown(handle, context):
+			_visible_cards.append(entry)
+		else:
+			entry.node.queue_free()
 	return not _visible_cards.is_empty()
+
+
+func _card_pressed(card: ShardPilotPromotion) -> void:
+	var sdk: Variant = _sdk.get_ref()
+	if sdk == null or _dismissed or not is_visible_in_tree():
+		return
+	if sdk._shelf_demo_fresh(_context):
+		sdk.open_promotion_demo(card, _context)
+	else:
+		sdk.open_promotion_store(card, _context)
 
 
 func _clicked(card: ShardPilotPromotion) -> void:
@@ -174,6 +212,8 @@ func _refresh_visible() -> void:
 			_visible_cards.remove_at(i)
 		elif item.play != null:
 			item.play.visible = demo_fresh
+			if item.open != null:
+				item.open.visible = demo_fresh
 	if _visible_cards.is_empty():
 		dismiss()
 

@@ -284,7 +284,8 @@ func shelf_current(cards_to_check: Array, context: Dictionary) -> Array:
 		lineup == null
 		or context.get("presentation_allowed") != true
 		or not lineup._usable()
-		or (context.get("offline") != true and not lineup._fresh())
+		or lineup._document.get("delivery") != "ready"
+		or (context.get("offline") != true and not lineup._shelf_fresh())
 	):
 		return active
 	var now: int = lineup._clock.unix_ms()
